@@ -1,0 +1,272 @@
+use crate::config::AppSettings;
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{COLORREF, POINT};
+use windows::Win32::Graphics::Gdi::{
+    CreatePen, CreateSolidBrush, DeleteObject, Ellipse, LineTo, MoveToEx, Polygon, SelectObject,
+    SetBkMode, SetTextColor, TextOutW, HDC, HGDIOBJ, PS_SOLID, TRANSPARENT,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BehaviorState {
+    Idle,
+    Walk,
+    Sleep,
+    Interact,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PetTick {
+    Redraw,
+    Move(i32),
+}
+
+pub struct PetState {
+    state: BehaviorState,
+    frame: u64,
+    last_interaction: Instant,
+    direction: i32,
+}
+
+impl Default for PetState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PetState {
+    pub fn new() -> Self {
+        Self {
+            state: BehaviorState::Idle,
+            frame: 0,
+            last_interaction: Instant::now(),
+            direction: 1,
+        }
+    }
+
+    pub fn state(&self) -> BehaviorState {
+        self.state
+    }
+
+    pub fn notify_interaction(&mut self) {
+        self.last_interaction = Instant::now();
+        self.state = BehaviorState::Interact;
+        self.frame = 0;
+    }
+
+    pub fn tick(&mut self, now: Instant) -> PetTick {
+        self.frame += 1;
+        let idle = now.duration_since(self.last_interaction);
+
+        self.state = if idle >= Duration::from_secs(90) {
+            BehaviorState::Sleep
+        } else if self.state == BehaviorState::Interact && self.frame < 40 {
+            BehaviorState::Interact
+        } else if self.frame % 900 < 180 {
+            BehaviorState::Walk
+        } else {
+            BehaviorState::Idle
+        };
+
+        if self.state == BehaviorState::Walk && self.frame % 240 == 0 {
+            if self.frame % 1800 == 0 {
+                self.direction = -self.direction;
+            }
+            return PetTick::Move(self.direction * 2);
+        }
+        PetTick::Redraw
+    }
+}
+
+pub fn hit_test(x: i32, y: i32, size: u32) -> bool {
+    let s = size as f32;
+    let px = x as f32;
+    let py = y as f32;
+    let cx = s / 2.0;
+    let body = ((px - cx) / (s * 0.31)).powi(2) + ((py - s * 0.63) / (s * 0.25)).powi(2) <= 1.0;
+    let head = ((px - cx) / (s * 0.20)).powi(2) + ((py - s * 0.36) / (s * 0.20)).powi(2) <= 1.0;
+    let ear_left = px >= cx - s * 0.22
+        && px <= cx - s * 0.06
+        && py >= s * 0.14
+        && py <= s * 0.33;
+    let ear_right = px >= cx + s * 0.06
+        && px <= cx + s * 0.22
+        && py >= s * 0.14
+        && py <= s * 0.33;
+    body || head || ear_left || ear_right
+}
+
+fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
+    COLORREF(((b as u32) << 16) | ((g as u32) << 8) | r as u32)
+}
+
+unsafe fn draw_cat(hdc: HDC, size: u32, frame: u64) {
+    let s = size as i32;
+    let cx = s / 2;
+    let bob = if frame % 40 < 20 { 1 } else { 0 };
+    let body_brush = CreateSolidBrush(rgb(196, 178, 152));
+    let body = SelectObject(hdc, HGDIOBJ(body_brush.0));
+    let outline = CreatePen(PS_SOLID, 2, rgb(72, 66, 58));
+    let pen = SelectObject(hdc, HGDIOBJ(outline.0));
+
+    Ellipse(hdc, cx - s * 31 / 100, s * 39 / 100 + bob, cx + s * 31 / 100, s * 88 / 100 + bob);
+
+    let ear_brush = CreateSolidBrush(rgb(214, 143, 143));
+    let old_ear = SelectObject(hdc, HGDIOBJ(ear_brush.0));
+    let ear_l = [
+        POINT { x: cx - s * 22 / 100, y: s * 28 / 100 },
+        POINT { x: cx - s * 16 / 100, y: s * 12 / 100 },
+        POINT { x: cx - s * 5 / 100, y: s * 29 / 100 },
+    ];
+    let ear_r = [
+        POINT { x: cx + s * 5 / 100, y: s * 29 / 100 },
+        POINT { x: cx + s * 16 / 100, y: s * 12 / 100 },
+        POINT { x: cx + s * 22 / 100, y: s * 28 / 100 },
+    ];
+    Polygon(hdc, &ear_l);
+    Polygon(hdc, &ear_r);
+    SelectObject(hdc, old_ear);
+    DeleteObject(HGDIOBJ(ear_brush.0));
+
+    SelectObject(hdc, HGDIOBJ(body_brush.0));
+    Ellipse(hdc, cx - s * 20 / 100, s * 24 / 100 + bob, cx + s * 20 / 100, s * 55 / 100 + bob);
+
+    let eye_brush = CreateSolidBrush(rgb(48, 44, 40));
+    let old_eye = SelectObject(hdc, HGDIOBJ(eye_brush.0));
+    if frame % 180 < 8 {
+        MoveToEx(hdc, cx - s * 11 / 100, s * 39 / 100 + bob, None);
+        LineTo(hdc, cx - s * 4 / 100, s * 39 / 100 + bob);
+        MoveToEx(hdc, cx + s * 4 / 100, s * 39 / 100 + bob, None);
+        LineTo(hdc, cx + s * 11 / 100, s * 39 / 100 + bob);
+    } else {
+        Ellipse(hdc, cx - s * 11 / 100, s * 35 / 100 + bob, cx - s * 5 / 100, s * 42 / 100 + bob);
+        Ellipse(hdc, cx + s * 5 / 100, s * 35 / 100 + bob, cx + s * 11 / 100, s * 42 / 100 + bob);
+    }
+    SelectObject(hdc, old_eye);
+    DeleteObject(HGDIOBJ(eye_brush.0));
+
+    let nose_brush = CreateSolidBrush(rgb(214, 143, 143));
+    let old_nose = SelectObject(hdc, HGDIOBJ(nose_brush.0));
+    Ellipse(hdc, cx - s * 2 / 100, s * 45 / 100 + bob, cx + s * 2 / 100, s * 48 / 100 + bob);
+    SelectObject(hdc, old_nose);
+    DeleteObject(HGDIOBJ(nose_brush.0));
+
+    let tail_wag = if frame % 30 < 15 { 1 } else { -1 };
+    MoveToEx(hdc, cx + s * 28 / 100, s * 78 / 100 + bob, None);
+    LineTo(hdc, cx + s * 42 / 100, s * (67 + tail_wag) / 100 + bob);
+    LineTo(hdc, cx + s * 47 / 100, s * (52 + tail_wag) / 100 + bob);
+
+    SelectObject(hdc, pen);
+    SelectObject(hdc, body);
+    DeleteObject(HGDIOBJ(outline.0));
+    DeleteObject(HGDIOBJ(body_brush.0));
+}
+
+unsafe fn draw_dog(hdc: HDC, size: u32, frame: u64) {
+    let s = size as i32;
+    let cx = s / 2;
+    let bob = if frame % 44 < 22 { 1 } else { 0 };
+    let body_brush = CreateSolidBrush(rgb(206, 168, 118));
+    let body = SelectObject(hdc, HGDIOBJ(body_brush.0));
+    let outline = CreatePen(PS_SOLID, 2, rgb(80, 62, 42));
+    let pen = SelectObject(hdc, HGDIOBJ(outline.0));
+
+    Ellipse(hdc, cx - s * 32 / 100, s * 39 / 100 + bob, cx + s * 32 / 100, s * 88 / 100 + bob);
+
+    let ear_brush = CreateSolidBrush(rgb(140, 104, 70));
+    let old_ear = SelectObject(hdc, HGDIOBJ(ear_brush.0));
+    Ellipse(hdc, cx - s * 27 / 100, s * 22 / 100 + bob, cx - s * 8 / 100, s * 47 / 100 + bob);
+    Ellipse(hdc, cx + s * 8 / 100, s * 22 / 100 + bob, cx + s * 27 / 100, s * 47 / 100 + bob);
+    SelectObject(hdc, old_ear);
+    DeleteObject(HGDIOBJ(ear_brush.0));
+
+    SelectObject(hdc, HGDIOBJ(body_brush.0));
+    Ellipse(hdc, cx - s * 21 / 100, s * 24 / 100 + bob, cx + s * 21 / 100, s * 56 / 100 + bob);
+
+    let eye_brush = CreateSolidBrush(rgb(48, 40, 32));
+    let old_eye = SelectObject(hdc, HGDIOBJ(eye_brush.0));
+    Ellipse(hdc, cx - s * 11 / 100, s * 35 / 100 + bob, cx - s * 5 / 100, s * 41 / 100 + bob);
+    Ellipse(hdc, cx + s * 5 / 100, s * 35 / 100 + bob, cx + s * 11 / 100, s * 41 / 100 + bob);
+    SelectObject(hdc, old_eye);
+    DeleteObject(HGDIOBJ(eye_brush.0));
+
+    let nose_brush = CreateSolidBrush(rgb(48, 40, 32));
+    let old_nose = SelectObject(hdc, HGDIOBJ(nose_brush.0));
+    Ellipse(hdc, cx - s * 3 / 100, s * 45 / 100 + bob, cx + s * 3 / 100, s * 49 / 100 + bob);
+    SelectObject(hdc, old_nose);
+    DeleteObject(HGDIOBJ(nose_brush.0));
+
+    let tail_wag = if frame % 24 < 12 { 1 } else { -1 };
+    MoveToEx(hdc, cx + s * 30 / 100, s * 76 / 100 + bob, None);
+    LineTo(hdc, cx + s * 44 / 100, s * (65 + tail_wag) / 100 + bob);
+    LineTo(hdc, cx + s * 48 / 100, s * (51 + tail_wag) / 100 + bob);
+
+    SelectObject(hdc, pen);
+    SelectObject(hdc, body);
+    DeleteObject(HGDIOBJ(outline.0));
+    DeleteObject(HGDIOBJ(body_brush.0));
+}
+
+pub unsafe fn render_pet(hdc: HDC, bits: *mut u8, settings: &AppSettings, pet: &PetState) {
+    let size = settings.window_size as usize;
+    if bits.is_null() {
+        return;
+    }
+    std::slice::from_raw_parts_mut(bits, size * size * 4).fill(0);
+    SetBkMode(hdc, TRANSPARENT);
+
+    if settings.pet_type == "dog" {
+        draw_dog(hdc, size as u32, pet.frame);
+    } else {
+        draw_cat(hdc, size as u32, pet.frame);
+    }
+
+    let name: Vec<u16> = settings
+        .pet_name
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    SetTextColor(hdc, rgb(64, 56, 48));
+    TextOutW(hdc, size as i32 / 2 - 24, size as i32 * 92 / 100, &name);
+
+    if pet.state() == BehaviorState::Sleep {
+        let zzz: Vec<u16> = "Zzz".encode_utf16().chain(std::iter::once(0)).collect();
+        SetTextColor(hdc, rgb(110, 110, 150));
+        TextOutW(hdc, size as i32 * 68 / 100, size as i32 * 18 / 100, &zzz);
+    }
+
+    let pixels = std::slice::from_raw_parts_mut(bits, size * size * 4);
+    for pixel in pixels.chunks_exact_mut(4) {
+        if pixel[0] != 0 || pixel[1] != 0 || pixel[2] != 0 {
+            pixel[3] = 255;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hit_test_covers_body_and_rejects_corner() {
+        assert!(hit_test(110, 140, 220));
+        assert!(hit_test(110, 80, 220));
+        assert!(!hit_test(5, 5, 220));
+        assert!(!hit_test(215, 215, 220));
+    }
+
+    #[test]
+    fn interaction_resets_to_interact_state() {
+        let mut pet = PetState::new();
+        pet.notify_interaction();
+        assert_eq!(pet.state(), BehaviorState::Interact);
+        let _ = pet.tick(Instant::now());
+    }
+
+    #[test]
+    fn long_idle_enters_sleep() {
+        let mut pet = PetState::new();
+        pet.last_interaction = Instant::now() - Duration::from_secs(120);
+        let _ = pet.tick(Instant::now());
+        assert_eq!(pet.state(), BehaviorState::Sleep);
+    }
+}
