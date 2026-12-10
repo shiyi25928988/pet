@@ -1,8 +1,10 @@
 use crate::config::{self, AppSettings};
 use crate::pet::{self, PetState, PetTick};
+use crate::storage::{Store, Todo};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr;
+use std::time::{SystemTime, UNIX_EPOCH};
 use windows::core::{PCWSTR, w};
 use windows::Win32::Foundation::{
     COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
@@ -14,11 +16,13 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, BM_GETCHECK, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBS_DROPDOWNLIST,
+    AppendMenuW, BM_GETCHECK, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL,
+    CBS_DROPDOWNLIST,
     CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
     GetCursorPos, GetDlgItem, GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
     GWL_EXSTYLE,
-    GWLP_USERDATA, HMENU, HTCAPTION, HTTRANSPARENT, IDC_ARROW, LoadCursorW, MF_STRING, MSG,
+    GWLP_USERDATA, HMENU, HTCAPTION, HTTRANSPARENT, IDC_ARROW, LB_ADDSTRING, LB_GETCURSEL,
+    LB_RESETCONTENT, LBS_STANDARD, LoadCursorW, MF_STRING, MSG,
     PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, SWP_FRAMECHANGED, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW, TrackPopupMenu, TranslateMessage, ULW_ALPHA,
@@ -26,14 +30,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_LBUTTONDOWN,     WM_NCHITTEST, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD,
     WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_OVERLAPPED, WS_POPUP,
     WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WINDOW_STYLE, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON,
-    BS_PUSHBUTTON,
+    BS_PUSHBUTTON, WNDPROC,
 };
-use windows::Win32::UI::Controls::{WC_BUTTONW, WC_COMBOBOXW, WC_EDITW, WC_STATICW};
+use windows::Win32::UI::Controls::{
+    WC_BUTTONW, WC_COMBOBOXW, WC_EDITW, WC_LISTBOXW, WC_STATICW,
+};
 
 const TIMER_HITTEST: usize = 1;
 const TIMER_ANIMATE: usize = 2;
+const TIMER_REMINDER: usize = 3;
+const TIMER_POINTS: usize = 4;
 const ID_SETTINGS: usize = 101;
 const ID_EXIT: usize = 102;
+const ID_WARDROBE: usize = 103;
+const ID_TODO: usize = 104;
 const WM_SETTINGS_APPLIED: u32 = WM_APP + 1;
 
 const ID_NAME: i32 = 201;
@@ -46,7 +56,10 @@ const ID_CANCEL: i32 = 206;
 struct AppState {
     settings: AppSettings,
     pet: PetState,
+    store: Store,
     settings_hwnd: Option<HWND>,
+    wardrobe_hwnd: Option<HWND>,
+    todo_hwnd: Option<HWND>,
     mem_dc: HDC,
     bitmap: HBITMAP,
     bits: *mut u8,
@@ -55,6 +68,20 @@ struct AppState {
 struct SettingsState {
     main_hwnd: HWND,
     draft: AppSettings,
+}
+
+struct WardrobeState {
+    main_hwnd: HWND,
+    outfits: Vec<crate::storage::Outfit>,
+}
+
+struct TodoState {
+    main_hwnd: HWND,
+    todos: Vec<Todo>,
+}
+
+struct ToastState {
+    text: String,
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -204,6 +231,8 @@ unsafe fn show_context_menu(hwnd: HWND) {
         return;
     };
     let _ = AppendMenuW(menu, MF_STRING, ID_SETTINGS, w!("设置(&S)"));
+    let _ = AppendMenuW(menu, MF_STRING, ID_WARDROBE, w!("衣橱(&W)"));
+    let _ = AppendMenuW(menu, MF_STRING, ID_TODO, w!("待办提醒(&T)"));
     let _ = AppendMenuW(menu, MF_STRING, ID_EXIT, w!("退出(&X)"));
     let mut cursor = POINT::default();
     if GetCursorPos(&mut cursor).is_ok() {
@@ -260,6 +289,8 @@ unsafe extern "system" fn main_wndproc(
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
             SetTimer(Some(hwnd), TIMER_HITTEST, 80, None);
             SetTimer(Some(hwnd), TIMER_ANIMATE, 60, None);
+            SetTimer(Some(hwnd), TIMER_REMINDER, 1000, None);
+            SetTimer(Some(hwnd), TIMER_POINTS, 600_000, None);
             LRESULT(0)
         }
         WM_TIMER => {
@@ -283,6 +314,21 @@ unsafe extern "system" fn main_wndproc(
                     }
                 }
                 paint(hwnd, state);
+            } else if wparam.0 == TIMER_REMINDER {
+                let state = app_state(hwnd);
+                let due = state.store.due_todos();
+                if !due.is_empty() {
+                    state.pet.notify_reminder();
+                    for todo in &due {
+                        show_toast(hwnd, &format!("提醒：{}", todo.title));
+                        let _ = state.store.complete_todo(&todo.id);
+                        let _ = state.store.add_points(1, "完成提醒");
+                    }
+                    paint(hwnd, state);
+                }
+            } else if wparam.0 == TIMER_POINTS {
+                let state = app_state(hwnd);
+                let _ = state.store.add_points(1, "使用时长");
             }
             LRESULT(0)
         }
@@ -313,6 +359,12 @@ unsafe extern "system" fn main_wndproc(
                 ID_SETTINGS => {
                     open_settings_window(hwnd, app_state(hwnd));
                 }
+                ID_WARDROBE => {
+                    open_wardrobe_window(hwnd, app_state(hwnd));
+                }
+                ID_TODO => {
+                    open_todo_window(hwnd, app_state(hwnd));
+                }
                 ID_EXIT => {
                     DestroyWindow(hwnd);
                 }
@@ -338,6 +390,8 @@ unsafe extern "system" fn main_wndproc(
             persist_position(hwnd, state);
             let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(hwnd), TIMER_HITTEST);
             let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(hwnd), TIMER_ANIMATE);
+            let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(hwnd), TIMER_REMINDER);
+            let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(hwnd), TIMER_POINTS);
             destroy_canvas(state);
             PostQuitMessage(0);
             LRESULT(0)
@@ -628,6 +682,499 @@ unsafe fn open_settings_window(main_hwnd: HWND, state: &mut AppState) {
     }
 }
 
+const ID_W_COMBO: i32 = 301;
+const ID_W_STATUS: i32 = 302;
+const ID_W_BUY: i32 = 303;
+const ID_W_EQUIP: i32 = 304;
+const ID_W_UNEQUIP: i32 = 305;
+const ID_W_CLOSE: i32 = 306;
+
+const ID_T_TITLE: i32 = 401;
+const ID_T_MINUTES: i32 = 402;
+const ID_T_ADD: i32 = 403;
+const ID_T_LIST: i32 = 404;
+const ID_T_DELETE: i32 = 405;
+const ID_T_CLOSE: i32 = 406;
+
+fn epoch_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+unsafe fn wardrobe_state(hwnd: HWND) -> &'static mut WardrobeState {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WardrobeState;
+    &mut *ptr
+}
+
+unsafe fn todo_state(hwnd: HWND) -> &'static mut TodoState {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TodoState;
+    &mut *ptr
+}
+
+unsafe fn toast_state(hwnd: HWND) -> &'static mut ToastState {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ToastState;
+    &mut *ptr
+}
+
+unsafe fn refresh_wardrobe(hwnd: HWND) {
+    let main_hwnd = wardrobe_state(hwnd).main_hwnd;
+    let app = app_state(main_hwnd);
+    let outfits = app.store.list_outfits(&app.settings.pet_type);
+    let state = wardrobe_state(hwnd);
+    state.outfits = outfits;
+    let combo = GetDlgItem(Some(hwnd), ID_W_COMBO).unwrap();
+    SendMessageW(combo, CB_RESETCONTENT, None, None);
+    for outfit in &state.outfits {
+        let status = if !outfit.owned {
+            "未拥有"
+        } else if outfit.equipped {
+            "已穿戴"
+        } else {
+            "已拥有"
+        };
+        let label = format!("{} · {} 分 · {}", outfit.name, outfit.price, status);
+        let wide_label = wide(&label);
+        SendMessageW(
+            combo,
+            CB_ADDSTRING,
+            None,
+            Some(LPARAM(wide_label.as_ptr() as isize)),
+        );
+    }
+    SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(0)), None);
+    let text = format!("当前积分：{}", app.store.balance());
+    let wide_text = wide(&text);
+    SetWindowTextW(
+        GetDlgItem(Some(hwnd), ID_W_STATUS).unwrap(),
+        PCWSTR(wide_text.as_ptr()),
+    );
+}
+
+unsafe extern "system" fn wardrobe_wndproc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match message {
+        WM_CREATE => {
+            let create = &*(lparam.0 as *const windows::Win32::UI::WindowsAndMessaging::CREATESTRUCTW);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
+            let hinstance = HINSTANCE(GetModuleHandleW(None).unwrap().0);
+            let combo = make_control(
+                hwnd,
+                WC_COMBOBOXW,
+                "",
+                ID_W_COMBO,
+                20,
+                18,
+                320,
+                130,
+                WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | CBS_DROPDOWNLIST as u32),
+                hinstance,
+            );
+            let status = make_control(
+                hwnd,
+                WC_STATICW,
+                "",
+                ID_W_STATUS,
+                20,
+                154,
+                320,
+                22,
+                WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0),
+                hinstance,
+            );
+            for (id, text, x) in [
+                (ID_W_BUY, "购买", 20),
+                (ID_W_EQUIP, "穿戴", 120),
+                (ID_W_UNEQUIP, "卸下", 220),
+            ] {
+                let button = make_control(
+                    hwnd,
+                    WC_BUTTONW,
+                    text,
+                    id,
+                    x,
+                    190,
+                    90,
+                    28,
+                    WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | BS_PUSHBUTTON as u32),
+                    hinstance,
+                );
+                apply_control_font(hwnd, button);
+            }
+            let close = make_control(
+                hwnd,
+                WC_BUTTONW,
+                "关闭",
+                ID_W_CLOSE,
+                20,
+                230,
+                90,
+                28,
+                WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | BS_PUSHBUTTON as u32),
+                hinstance,
+            );
+            for control in [combo, status, close] {
+                apply_control_font(hwnd, control);
+            }
+            refresh_wardrobe(hwnd);
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let id = (wparam.0 & 0xffff) as i32;
+            match id {
+                ID_W_BUY | ID_W_EQUIP | ID_W_UNEQUIP => {
+                    let index = SendMessageW(
+                        GetDlgItem(Some(hwnd), ID_W_COMBO).unwrap(),
+                        CB_GETCURSEL,
+                        None,
+                        None,
+                    )
+                    .0;
+                    let main_hwnd = wardrobe_state(hwnd).main_hwnd;
+                    let outfit_id = {
+                        let state = wardrobe_state(hwnd);
+                        match usize::try_from(index).ok().and_then(|i| state.outfits.get(i)) {
+                            Some(outfit) => outfit.id.clone(),
+                            None => String::new(),
+                        }
+                    };
+                    if !outfit_id.is_empty() {
+                        let app = app_state(main_hwnd);
+                        if id == ID_W_BUY {
+                            let _ = app.store.buy_outfit(&outfit_id);
+                        } else {
+                            let equip = id == ID_W_EQUIP;
+                            let _ = app.store.set_equipped(&outfit_id, equip);
+                            app.pet.set_equipped(app.store.equipped());
+                            paint(main_hwnd, app);
+                        }
+                    }
+                    refresh_wardrobe(hwnd);
+                }
+                ID_W_CLOSE => {
+                    DestroyWindow(hwnd);
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WardrobeState;
+            if !ptr.is_null() {
+                let state = wardrobe_state(hwnd);
+                app_state(state.main_hwnd).wardrobe_hwnd = None;
+                drop(Box::from_raw(ptr));
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, message, wparam, lparam),
+    }
+}
+
+unsafe fn open_wardrobe_window(main_hwnd: HWND, state: &mut AppState) {
+    if let Some(hwnd) = state.wardrobe_hwnd {
+        let _ = SetForegroundWindow(hwnd);
+        return;
+    }
+    let outfits = state.store.list_outfits(&state.settings.pet_type);
+    let ptr = Box::into_raw(Box::new(WardrobeState {
+        main_hwnd,
+        outfits,
+    }));
+    let hinstance = HINSTANCE(GetModuleHandleW(None).unwrap().0);
+    match CreateWindowExW(
+        Default::default(),
+        w!("DesktopPetWardrobe"),
+        w!("衣橱 - 桌面宠物助手"),
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+        300,
+        200,
+        380,
+        310,
+        None,
+        None,
+        Some(hinstance),
+        Some(ptr as *const c_void),
+    ) {
+        Ok(hwnd) => {
+            ShowWindow(hwnd, SW_SHOW);
+            state.wardrobe_hwnd = Some(hwnd);
+        }
+        Err(_) => {
+            drop(Box::from_raw(ptr));
+        }
+    }
+}
+
+unsafe fn refresh_todos(hwnd: HWND) {
+    let main_hwnd = todo_state(hwnd).main_hwnd;
+    let app = app_state(main_hwnd);
+    let todos: Vec<Todo> = app
+        .store
+        .list_todos()
+        .into_iter()
+        .filter(|todo| !todo.done)
+        .collect();
+    let state = todo_state(hwnd);
+    state.todos = todos;
+    let list = GetDlgItem(Some(hwnd), ID_T_LIST).unwrap();
+    SendMessageW(list, LB_RESETCONTENT, None, None);
+    let now = epoch_secs();
+    for todo in &state.todos {
+        let minutes = (todo.due_at - now) / 60;
+        let label = if minutes <= 0 {
+            format!("{} · 即将提醒", todo.title)
+        } else {
+            format!("{} · {} 分钟后", todo.title, minutes)
+        };
+        let wide_label = wide(&label);
+        SendMessageW(
+            list,
+            LB_ADDSTRING,
+            None,
+            Some(LPARAM(wide_label.as_ptr() as isize)),
+        );
+    }
+}
+
+unsafe extern "system" fn todo_wndproc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match message {
+        WM_CREATE => {
+            let create = &*(lparam.0 as *const windows::Win32::UI::WindowsAndMessaging::CREATESTRUCTW);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
+            let hinstance = HINSTANCE(GetModuleHandleW(None).unwrap().0);
+            for (text, x, y) in [("待办内容", 18, 20), ("分钟后提醒", 18, 58)] {
+                let label = make_control(
+                    hwnd,
+                    WC_STATICW,
+                    text,
+                    0,
+                    x,
+                    y,
+                    90,
+                    22,
+                    WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0),
+                    hinstance,
+                );
+                apply_control_font(hwnd, label);
+            }
+            let controls = [
+                make_control(hwnd, WC_EDITW, "", ID_T_TITLE, 110, 18, 210, 24, WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | WS_BORDER.0), hinstance),
+                make_control(hwnd, WC_EDITW, "10", ID_T_MINUTES, 110, 56, 210, 24, WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | WS_BORDER.0), hinstance),
+                make_control(hwnd, WC_BUTTONW, "添加", ID_T_ADD, 18, 96, 90, 28, WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | BS_DEFPUSHBUTTON as u32), hinstance),
+                make_control(hwnd, WC_BUTTONW, "删除", ID_T_DELETE, 120, 96, 90, 28, WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | BS_PUSHBUTTON as u32), hinstance),
+                make_control(hwnd, WC_BUTTONW, "关闭", ID_T_CLOSE, 222, 96, 90, 28, WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | BS_PUSHBUTTON as u32), hinstance),
+                make_control(hwnd, WC_LISTBOXW, "", ID_T_LIST, 18, 136, 294, 130, WINDOW_STYLE(LBS_STANDARD as u32 | WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0), hinstance),
+            ];
+            for control in controls {
+                apply_control_font(hwnd, control);
+            }
+            refresh_todos(hwnd);
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let id = (wparam.0 & 0xffff) as i32;
+            match id {
+                ID_T_ADD => {
+                    let title = read_text(GetDlgItem(Some(hwnd), ID_T_TITLE).unwrap());
+                    let minutes = read_text(GetDlgItem(Some(hwnd), ID_T_MINUTES).unwrap())
+                        .trim()
+                        .parse::<i64>()
+                        .unwrap_or(10)
+                        .clamp(1, 60 * 24 * 30);
+                    if !title.trim().is_empty() {
+                        let main_hwnd = todo_state(hwnd).main_hwnd;
+                        let app = app_state(main_hwnd);
+                        let _ = app.store.add_todo(
+                            &title,
+                            epoch_secs() + minutes * 60,
+                            "manual",
+                            true,
+                        );
+                        refresh_todos(hwnd);
+                    }
+                }
+                ID_T_DELETE => {
+                    let index = SendMessageW(
+                        GetDlgItem(Some(hwnd), ID_T_LIST).unwrap(),
+                        LB_GETCURSEL,
+                        None,
+                        None,
+                    )
+                    .0;
+                    let main_hwnd = todo_state(hwnd).main_hwnd;
+                    let selected = usize::try_from(index)
+                        .ok()
+                        .and_then(|i| todo_state(hwnd).todos.get(i))
+                        .map(|todo| todo.id.clone());
+                    if let Some(id) = selected {
+                        let _ = app_state(main_hwnd).store.delete_todo(&id);
+                        refresh_todos(hwnd);
+                    }
+                }
+                ID_T_CLOSE => {
+                    DestroyWindow(hwnd);
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TodoState;
+            if !ptr.is_null() {
+                let state = todo_state(hwnd);
+                app_state(state.main_hwnd).todo_hwnd = None;
+                drop(Box::from_raw(ptr));
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, message, wparam, lparam),
+    }
+}
+
+unsafe fn open_todo_window(main_hwnd: HWND, state: &mut AppState) {
+    if let Some(hwnd) = state.todo_hwnd {
+        let _ = SetForegroundWindow(hwnd);
+        return;
+    }
+    let ptr = Box::into_raw(Box::new(TodoState {
+        main_hwnd,
+        todos: Vec::new(),
+    }));
+    let hinstance = HINSTANCE(GetModuleHandleW(None).unwrap().0);
+    match CreateWindowExW(
+        Default::default(),
+        w!("DesktopPetTodo"),
+        w!("待办提醒 - 桌面宠物助手"),
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+        320,
+        210,
+        360,
+        330,
+        None,
+        None,
+        Some(hinstance),
+        Some(ptr as *const c_void),
+    ) {
+        Ok(hwnd) => {
+            ShowWindow(hwnd, SW_SHOW);
+            state.todo_hwnd = Some(hwnd);
+        }
+        Err(_) => {
+            drop(Box::from_raw(ptr));
+        }
+    }
+}
+
+unsafe fn show_toast(main_hwnd: HWND, text: &str) {
+    let ptr = Box::into_raw(Box::new(ToastState {
+        text: text.to_string(),
+    }));
+    let hinstance = HINSTANCE(GetModuleHandleW(None).unwrap().0);
+    let mut rect = RECT::default();
+    let (x, y) = if GetWindowRect(main_hwnd, &mut rect).is_ok() {
+        (rect.left + 16, rect.top + 16)
+    } else {
+        (200, 200)
+    };
+    match CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+        w!("DesktopPetToast"),
+        w!("桌面宠物提醒"),
+        WS_POPUP | WS_BORDER,
+        x,
+        y,
+        280,
+        64,
+        None,
+        None,
+        Some(hinstance),
+        Some(ptr as *const c_void),
+    ) {
+        Ok(hwnd) => {
+            SetTimer(Some(hwnd), 1, 8000, None);
+            ShowWindow(hwnd, SW_SHOW);
+        }
+        Err(_) => {
+            drop(Box::from_raw(ptr));
+        }
+    }
+}
+
+unsafe extern "system" fn toast_wndproc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match message {
+        WM_CREATE => {
+            let create = &*(lparam.0 as *const windows::Win32::UI::WindowsAndMessaging::CREATESTRUCTW);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
+            let hinstance = HINSTANCE(GetModuleHandleW(None).unwrap().0);
+            let text = wide(&toast_state(hwnd).text);
+            let label = CreateWindowExW(
+                Default::default(),
+                WC_STATICW,
+                PCWSTR(text.as_ptr()),
+                WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0),
+                8,
+                8,
+                264,
+                44,
+                Some(hwnd),
+                None,
+                Some(hinstance),
+                None,
+            );
+            apply_control_font(hwnd, label.unwrap_or_default());
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ToastState;
+            if !ptr.is_null() {
+                let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(hwnd), 1);
+                drop(Box::from_raw(ptr));
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, message, wparam, lparam),
+    }
+}
+
 pub fn run() {
     unsafe {
         let hmodule = GetModuleHandleW(None).expect("module handle");
@@ -653,15 +1200,45 @@ pub fn run() {
             ..Default::default()
         };
         RegisterClassW(&settings_class);
+        let extra_classes: [(windows::core::PCWSTR, WNDPROC); 2] = [
+            (w!("DesktopPetWardrobe"), Some(wardrobe_wndproc)),
+            (w!("DesktopPetTodo"), Some(todo_wndproc)),
+        ];
+        for (name, procedure) in extra_classes {
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: procedure,
+                lpszClassName: name,
+                hCursor: main_class.hCursor,
+                hInstance: hinstance,
+                ..Default::default()
+            });
+        }
+
+        let toast_class = WNDCLASSW {
+            lpfnWndProc: Some(toast_wndproc),
+            lpszClassName: w!("DesktopPetToast"),
+            hCursor: main_class.hCursor,
+            hInstance: hinstance,
+            ..Default::default()
+        };
+        RegisterClassW(&toast_class);
 
         let settings = config::load_settings();
+        let store = Store::open().expect("open local database");
+        let _ = store.grant_daily_start();
+        let equipped = store.equipped();
+        let mut pet = PetState::new();
+        pet.set_equipped(equipped);
         let screen = GetDC(None);
         let (mem_dc, bitmap, bits) = create_canvas(screen, settings.window_size);
         ReleaseDC(None, screen);
         let mut state = Box::new(AppState {
             settings,
-            pet: PetState::new(),
+            pet,
+            store,
             settings_hwnd: None,
+            wardrobe_hwnd: None,
+            todo_hwnd: None,
             mem_dc,
             bitmap,
             bits,

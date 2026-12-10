@@ -2,8 +2,8 @@ use crate::config::AppSettings;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{COLORREF, POINT};
 use windows::Win32::Graphics::Gdi::{
-    CreatePen, CreateSolidBrush, DeleteObject, Ellipse, LineTo, MoveToEx, Polygon, SelectObject,
-    SetBkMode, SetTextColor, TextOutW, HDC, HGDIOBJ, PS_SOLID, TRANSPARENT,
+    CreatePen, CreateSolidBrush, DeleteObject, Ellipse, LineTo, MoveToEx, Polygon, Rectangle,
+    SelectObject, SetBkMode, SetTextColor, TextOutW, HDC, HGDIOBJ, PS_SOLID, TRANSPARENT,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12,6 +12,7 @@ pub enum BehaviorState {
     Walk,
     Sleep,
     Interact,
+    Alert,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,6 +26,7 @@ pub struct PetState {
     frame: u64,
     last_interaction: Instant,
     direction: i32,
+    equipped: Vec<String>,
 }
 
 impl Default for PetState {
@@ -40,6 +42,7 @@ impl PetState {
             frame: 0,
             last_interaction: Instant::now(),
             direction: 1,
+            equipped: Vec::new(),
         }
     }
 
@@ -53,11 +56,22 @@ impl PetState {
         self.frame = 0;
     }
 
+    pub fn notify_reminder(&mut self) {
+        self.state = BehaviorState::Alert;
+        self.frame = 0;
+    }
+
+    pub fn set_equipped(&mut self, equipped: Vec<String>) {
+        self.equipped = equipped;
+    }
+
     pub fn tick(&mut self, now: Instant) -> PetTick {
         self.frame += 1;
         let idle = now.duration_since(self.last_interaction);
 
-        self.state = if idle >= Duration::from_secs(90) {
+        self.state = if self.state == BehaviorState::Alert && self.frame < 120 {
+            BehaviorState::Alert
+        } else if idle >= Duration::from_secs(90) {
             BehaviorState::Sleep
         } else if self.state == BehaviorState::Interact && self.frame < 40 {
             BehaviorState::Interact
@@ -206,6 +220,36 @@ unsafe fn draw_dog(hdc: HDC, size: u32, frame: u64) {
     DeleteObject(HGDIOBJ(body_brush.0));
 }
 
+unsafe fn draw_outfits(hdc: HDC, size: u32, pet_type: &str, equipped: &[String]) {
+    let s = size as i32;
+    let cx = s / 2;
+    for item in equipped {
+        if item.as_str() == format!("{pet_type}-hat") {
+            let brush = CreateSolidBrush(rgb(190, 70, 70));
+            let old = SelectObject(hdc, HGDIOBJ(brush.0));
+            Rectangle(hdc, cx - s * 19 / 100, s * 12 / 100, cx + s * 19 / 100, s * 25 / 100);
+            Ellipse(hdc, cx - s * 25 / 100, s * 22 / 100, cx + s * 25 / 100, s * 28 / 100);
+            SelectObject(hdc, old);
+            DeleteObject(HGDIOBJ(brush.0));
+        } else if item.as_str() == format!("{pet_type}-scarf") {
+            let brush = CreateSolidBrush(rgb(70, 130, 180));
+            let old = SelectObject(hdc, HGDIOBJ(brush.0));
+            Rectangle(hdc, cx - s * 18 / 100, s * 53 / 100, cx + s * 18 / 100, s * 60 / 100);
+            SelectObject(hdc, old);
+            DeleteObject(HGDIOBJ(brush.0));
+        } else if item.as_str() == format!("{pet_type}-glasses") {
+            let pen = CreatePen(PS_SOLID, 2, rgb(60, 60, 70));
+            let old = SelectObject(hdc, HGDIOBJ(pen.0));
+            Ellipse(hdc, cx - s * 13 / 100, s * 33 / 100, cx - s * 3 / 100, s * 43 / 100);
+            Ellipse(hdc, cx + s * 3 / 100, s * 33 / 100, cx + s * 13 / 100, s * 43 / 100);
+            MoveToEx(hdc, cx - s * 3 / 100, s * 38 / 100, None);
+            LineTo(hdc, cx + s * 3 / 100, s * 38 / 100);
+            SelectObject(hdc, old);
+            DeleteObject(HGDIOBJ(pen.0));
+        }
+    }
+}
+
 pub unsafe fn render_pet(hdc: HDC, bits: *mut u8, settings: &AppSettings, pet: &PetState) {
     let size = settings.window_size as usize;
     if bits.is_null() {
@@ -219,6 +263,7 @@ pub unsafe fn render_pet(hdc: HDC, bits: *mut u8, settings: &AppSettings, pet: &
     } else {
         draw_cat(hdc, size as u32, pet.frame);
     }
+    draw_outfits(hdc, size as u32, &settings.pet_type, &pet.equipped);
 
     let name: Vec<u16> = settings
         .pet_name

@@ -4,6 +4,7 @@
 mod app;
 mod config;
 mod pet;
+mod storage;
 
 fn main() {
     app::run();
