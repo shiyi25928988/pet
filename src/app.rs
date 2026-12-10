@@ -1,9 +1,11 @@
-use crate::config::{self, AppSettings};
+use crate::ai::{self, AiReply, ChatPayload, TodoAction};
+use crate::config::{self, AiConfig, AppSettings};
 use crate::pet::{self, PetState, PetTick};
 use crate::storage::{Store, Todo};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr;
+use std::sync::mpsc::{self, Receiver};
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows::core::{PCWSTR, w};
 use windows::Win32::Foundation::{
@@ -30,7 +32,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_LBUTTONDOWN,     WM_NCHITTEST, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD,
     WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_OVERLAPPED, WS_POPUP,
     WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WINDOW_STYLE, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON,
-    BS_PUSHBUTTON, WNDPROC,
+    BS_PUSHBUTTON, ES_PASSWORD, WNDPROC,
 };
 use windows::Win32::UI::Controls::{
     WC_BUTTONW, WC_COMBOBOXW, WC_EDITW, WC_LISTBOXW, WC_STATICW,
@@ -44,6 +46,8 @@ const ID_SETTINGS: usize = 101;
 const ID_EXIT: usize = 102;
 const ID_WARDROBE: usize = 103;
 const ID_TODO: usize = 104;
+const ID_AI_SETTINGS: usize = 105;
+const ID_CHAT: usize = 106;
 const WM_SETTINGS_APPLIED: u32 = WM_APP + 1;
 
 const ID_NAME: i32 = 201;
@@ -52,14 +56,19 @@ const ID_TRANSPARENCY: i32 = 203;
 const ID_TOPMOST: i32 = 204;
 const ID_SAVE: i32 = 205;
 const ID_CANCEL: i32 = 206;
+const ID_PERSONA: i32 = 207;
 
 struct AppState {
     settings: AppSettings,
     pet: PetState,
     store: Store,
+    ai_config: AiConfig,
+    chat_session_id: Option<String>,
     settings_hwnd: Option<HWND>,
     wardrobe_hwnd: Option<HWND>,
     todo_hwnd: Option<HWND>,
+    ai_settings_hwnd: Option<HWND>,
+    chat_hwnd: Option<HWND>,
     mem_dc: HDC,
     bitmap: HBITMAP,
     bits: *mut u8,
@@ -82,6 +91,19 @@ struct TodoState {
 
 struct ToastState {
     text: String,
+}
+
+struct AiSettingsState {
+    main_hwnd: HWND,
+    draft: AiConfig,
+    test_rx: Option<Receiver<Result<AiReply, String>>>,
+}
+
+struct ChatState {
+    main_hwnd: HWND,
+    session_id: String,
+    reply_rx: Option<Receiver<Result<AiReply, String>>>,
+    pending: Option<(String, TodoAction)>,
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -233,6 +255,8 @@ unsafe fn show_context_menu(hwnd: HWND) {
     let _ = AppendMenuW(menu, MF_STRING, ID_SETTINGS, w!("设置(&S)"));
     let _ = AppendMenuW(menu, MF_STRING, ID_WARDROBE, w!("衣橱(&W)"));
     let _ = AppendMenuW(menu, MF_STRING, ID_TODO, w!("待办提醒(&T)"));
+    let _ = AppendMenuW(menu, MF_STRING, ID_CHAT, w!("和宠物聊天(&C)"));
+    let _ = AppendMenuW(menu, MF_STRING, ID_AI_SETTINGS, w!("AI 设置(&A)"));
     let _ = AppendMenuW(menu, MF_STRING, ID_EXIT, w!("退出(&X)"));
     let mut cursor = POINT::default();
     if GetCursorPos(&mut cursor).is_ok() {
@@ -365,6 +389,12 @@ unsafe extern "system" fn main_wndproc(
                 ID_TODO => {
                     open_todo_window(hwnd, app_state(hwnd));
                 }
+                ID_AI_SETTINGS => {
+                    open_ai_settings_window(hwnd, app_state(hwnd));
+                }
+                ID_CHAT => {
+                    open_chat_window(hwnd, app_state(hwnd));
+                }
                 ID_EXIT => {
                     DestroyWindow(hwnd);
                 }
@@ -466,6 +496,7 @@ unsafe extern "system" fn settings_wndproc(
                 ("宠物名字", 18, 22),
                 ("宠物类型", 18, 60),
                 ("透明度(%)", 18, 98),
+                ("说话风格", 18, 166),
             ];
             for (text, x, y) in labels {
                 let label = make_control(
@@ -531,7 +562,19 @@ unsafe extern "system" fn settings_wndproc(
                 WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32),
                 hinstance,
             );
-            for control in [name, combo, transparency, topmost] {
+            let persona = make_control(
+                hwnd,
+                WC_COMBOBOXW,
+                "",
+                ID_PERSONA,
+                110,
+                164,
+                210,
+                90,
+                WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | CBS_DROPDOWNLIST as u32),
+                hinstance,
+            );
+            for control in [name, combo, transparency, topmost, persona] {
                 apply_control_font(hwnd, control);
             }
             make_control(
@@ -540,7 +583,7 @@ unsafe extern "system" fn settings_wndproc(
                 "保存",
                 ID_SAVE,
                 110,
-                176,
+                212,
                 96,
                 30,
                 WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | BS_DEFPUSHBUTTON as u32),
@@ -552,7 +595,7 @@ unsafe extern "system" fn settings_wndproc(
                 "取消",
                 ID_CANCEL,
                 224,
-                176,
+                212,
                 96,
                 30,
                 WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | BS_PUSHBUTTON as u32),
@@ -570,6 +613,28 @@ unsafe extern "system" fn settings_wndproc(
                 combo,
                 CB_SETCURSEL,
                 Some(WPARAM(if draft.pet_type == "dog" { 1 } else { 0 })),
+                None,
+            );
+            for text in ["自动（按宠物类型）", "可爱猫", "活泼狗", "助手模式", "幽默模式"] {
+                let value = wide(text);
+                SendMessageW(
+                    persona,
+                    CB_ADDSTRING,
+                    None,
+                    Some(LPARAM(value.as_ptr() as isize)),
+                );
+            }
+            let persona_index = match draft.persona_id.as_str() {
+                "cute" => 1,
+                "energetic" => 2,
+                "helper" => 3,
+                "humor" => 4,
+                _ => 0,
+            };
+            SendMessageW(
+                persona,
+                CB_SETCURSEL,
+                Some(WPARAM(persona_index)),
                 None,
             );
             if draft.always_on_top {
@@ -611,6 +676,21 @@ unsafe extern "system" fn settings_wndproc(
                     )
                     .0;
                     draft.always_on_top = checked != 0;
+                    let persona_index = SendMessageW(
+                        GetDlgItem(Some(hwnd), ID_PERSONA).unwrap(),
+                        CB_GETCURSEL,
+                        None,
+                        None,
+                    )
+                    .0;
+                    draft.persona_id = match persona_index {
+                        1 => "cute",
+                        2 => "energetic",
+                        3 => "helper",
+                        4 => "humor",
+                        _ => "auto",
+                    }
+                    .to_string();
                     let main = state.main_hwnd;
                     SendMessageW(
                         main,
@@ -664,7 +744,7 @@ unsafe fn open_settings_window(main_hwnd: HWND, state: &mut AppState) {
         260,
         180,
         350,
-        250,
+        300,
         None,
         None,
         Some(hinstance),
@@ -1175,6 +1255,502 @@ unsafe extern "system" fn toast_wndproc(
     }
 }
 
+const ID_AI_URL: i32 = 501;
+const ID_AI_MODEL: i32 = 502;
+const ID_AI_TEMP: i32 = 503;
+const ID_AI_TOKENS: i32 = 504;
+const ID_AI_TIMEOUT: i32 = 505;
+const ID_AI_ENABLED: i32 = 506;
+const ID_AI_KEY: i32 = 507;
+const ID_AI_TEST: i32 = 508;
+const ID_AI_SAVE: i32 = 509;
+const ID_AI_CLEAR: i32 = 510;
+const ID_AI_CLOSE: i32 = 511;
+const ID_AI_STATUS: i32 = 512;
+
+const ID_CHAT_LIST: i32 = 601;
+const ID_CHAT_INPUT: i32 = 602;
+const ID_CHAT_SEND: i32 = 603;
+const ID_CHAT_CLEAR: i32 = 604;
+const ID_CHAT_CONFIRM: i32 = 605;
+const ID_CHAT_CANCEL: i32 = 606;
+const ID_CHAT_CLOSE: i32 = 607;
+
+unsafe fn ai_settings_state(hwnd: HWND) -> &'static mut AiSettingsState {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AiSettingsState;
+    &mut *ptr
+}
+
+unsafe fn chat_state(hwnd: HWND) -> &'static mut ChatState {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ChatState;
+    &mut *ptr
+}
+
+unsafe fn set_status(hwnd: HWND, id: i32, text: &str) {
+    let value = wide(text);
+    if let Ok(control) = GetDlgItem(Some(hwnd), id) {
+        SetWindowTextW(control, PCWSTR(value.as_ptr()));
+    }
+}
+
+unsafe fn read_ai_settings_from_controls(hwnd: HWND) -> AiConfig {
+    let number = |id: i32, default: f64| -> f64 {
+        read_text(GetDlgItem(Some(hwnd), id).unwrap_or_default())
+            .trim()
+            .parse::<f64>()
+            .unwrap_or(default)
+    };
+    let enabled = SendMessageW(
+        GetDlgItem(Some(hwnd), ID_AI_ENABLED).unwrap_or_default(),
+        BM_GETCHECK,
+        None,
+        None,
+    )
+    .0
+        != 0;
+    config::sanitize_ai_config(AiConfig {
+        api_url: read_text(GetDlgItem(Some(hwnd), ID_AI_URL).unwrap_or_default()),
+        model: read_text(GetDlgItem(Some(hwnd), ID_AI_MODEL).unwrap_or_default()),
+        temperature: number(ID_AI_TEMP, 0.7) as f32,
+        max_tokens: number(ID_AI_TOKENS, 512.0) as u32,
+        timeout_ms: number(ID_AI_TIMEOUT, 20000.0) as u64,
+        enabled,
+    })
+}
+
+unsafe extern "system" fn ai_settings_wndproc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match message {
+        WM_CREATE => {
+            let create = &*(lparam.0 as *const windows::Win32::UI::WindowsAndMessaging::CREATESTRUCTW);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
+            let hinstance = HINSTANCE(GetModuleHandleW(None).unwrap().0);
+            let draft = ai_settings_state(hwnd).draft.clone();
+            let fields = [
+                ("API 地址", ID_AI_URL, 20, draft.api_url.clone(), false),
+                ("模型名称", ID_AI_MODEL, 58, draft.model.clone(), false),
+                ("温度", ID_AI_TEMP, 96, draft.temperature.to_string(), false),
+                ("最大 tokens", ID_AI_TOKENS, 134, draft.max_tokens.to_string(), false),
+                ("超时(ms)", ID_AI_TIMEOUT, 172, draft.timeout_ms.to_string(), false),
+                ("API Key", ID_AI_KEY, 210, String::new(), true),
+            ];
+            for (label, id, y, value, password) in fields {
+                let caption = make_control(hwnd, WC_STATICW, label, 0, 18, y, 92, 22, WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0), hinstance);
+                let style = WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | WS_BORDER.0
+                    | if password { ES_PASSWORD as u32 } else { 0 };
+                let edit = make_control(hwnd, WC_EDITW, "", id, 118, y, 270, 22, WINDOW_STYLE(style), hinstance);
+                apply_control_font(hwnd, caption);
+                apply_control_font(hwnd, edit);
+                if !value.is_empty() {
+                    let wide_value = wide(&value);
+                    SetWindowTextW(edit, PCWSTR(wide_value.as_ptr()));
+                }
+            }
+            let enabled = make_control(hwnd, WC_BUTTONW, "启用自定义 AI", ID_AI_ENABLED, 118, 244, 270, 24, WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32), hinstance);
+            apply_control_font(hwnd, enabled);
+            if draft.enabled {
+                SendMessageW(enabled, windows::Win32::UI::WindowsAndMessaging::BM_SETCHECK, Some(WPARAM(1)), None);
+            }
+            for (id, text, x) in [
+                (ID_AI_TEST, "测试连接", 18),
+                (ID_AI_SAVE, "保存", 120),
+                (ID_AI_CLEAR, "清除密钥", 222),
+                (ID_AI_CLOSE, "关闭", 324),
+            ] {
+                let button = make_control(hwnd, WC_BUTTONW, text, id, x, 280, 92, 28, WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | BS_PUSHBUTTON as u32), hinstance);
+                apply_control_font(hwnd, button);
+            }
+            let status = make_control(hwnd, WC_STATICW, "密钥仅保存在本机 Windows 凭据管理器", ID_AI_STATUS, 18, 320, 398, 22, WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0), hinstance);
+            apply_control_font(hwnd, status);
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let id = (wparam.0 & 0xffff) as i32;
+            match id {
+                ID_AI_TEST => {
+                    let draft = read_ai_settings_from_controls(hwnd);
+                    let key = read_text(GetDlgItem(Some(hwnd), ID_AI_KEY).unwrap_or_default());
+                    let key = if key.trim().is_empty() {
+                        ai::get_api_key().unwrap_or_default()
+                    } else {
+                        key
+                    };
+                    let (tx, rx) = mpsc::channel();
+                    std::thread::spawn(move || {
+                        let messages = vec![ChatPayload {
+                            role: "user".to_string(),
+                            content: "请只回复：连接正常".to_string(),
+                        }];
+                        let _ = tx.send(ai::call(&draft, &key, messages, false));
+                    });
+                    ai_settings_state(hwnd).test_rx = Some(rx);
+                    SetTimer(Some(hwnd), 1, 200, None);
+                    set_status(hwnd, ID_AI_STATUS, "正在测试连接…");
+                }
+                ID_AI_SAVE => {
+                    let draft = read_ai_settings_from_controls(hwnd);
+                    let key = read_text(GetDlgItem(Some(hwnd), ID_AI_KEY).unwrap_or_default());
+                    let key_result = if key.trim().is_empty() {
+                        Ok(())
+                    } else {
+                        ai::set_api_key(&key)
+                    };
+                    match key_result.and_then(|_| config::save_ai_config(&draft).map_err(|e| e.to_string())) {
+                        Ok(()) => {
+                            let main = ai_settings_state(hwnd).main_hwnd;
+                            app_state(main).ai_config = draft;
+                            set_status(hwnd, ID_AI_STATUS, "已保存配置，密钥存于本机凭据管理器");
+                        }
+                        Err(error) => set_status(hwnd, ID_AI_STATUS, &format!("保存失败：{error}")),
+                    }
+                }
+                ID_AI_CLEAR => {
+                    match ai::clear_api_key() {
+                        Ok(()) => set_status(hwnd, ID_AI_STATUS, "已清除本机凭据"),
+                        Err(error) => set_status(hwnd, ID_AI_STATUS, &format!("清除失败：{error}")),
+                    }
+                    if let Ok(control) = GetDlgItem(Some(hwnd), ID_AI_KEY) {
+                        SetWindowTextW(control, w!(""));
+                    }
+                }
+                ID_AI_CLOSE => {
+                    DestroyWindow(hwnd);
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            let state = ai_settings_state(hwnd);
+            if let Some(rx) = &state.test_rx {
+                if let Ok(result) = rx.try_recv() {
+                    let text = match result {
+                        Ok(reply) if !reply.content.trim().is_empty() => "连接正常".to_string(),
+                        Ok(_) => "服务返回空内容".to_string(),
+                        Err(error) => format!("连接失败：{error}"),
+                    };
+                    set_status(hwnd, ID_AI_STATUS, &text);
+                    state.test_rx = None;
+                    let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(hwnd), 1);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AiSettingsState;
+            if !ptr.is_null() {
+                let state = ai_settings_state(hwnd);
+                app_state(state.main_hwnd).ai_settings_hwnd = None;
+                let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(hwnd), 1);
+                drop(Box::from_raw(ptr));
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, message, wparam, lparam),
+    }
+}
+
+unsafe fn open_ai_settings_window(main_hwnd: HWND, state: &mut AppState) {
+    if let Some(hwnd) = state.ai_settings_hwnd {
+        let _ = SetForegroundWindow(hwnd);
+        return;
+    }
+    let ptr = Box::into_raw(Box::new(AiSettingsState {
+        main_hwnd,
+        draft: state.ai_config.clone(),
+        test_rx: None,
+    }));
+    let hinstance = HINSTANCE(GetModuleHandleW(None).unwrap().0);
+    match CreateWindowExW(
+        Default::default(),
+        w!("DesktopPetAiSettings"),
+        w!("AI 设置 - 桌面宠物助手"),
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+        240,
+        120,
+        460,
+        390,
+        None,
+        None,
+        Some(hinstance),
+        Some(ptr as *const c_void),
+    ) {
+        Ok(hwnd) => {
+            ShowWindow(hwnd, SW_SHOW);
+            state.ai_settings_hwnd = Some(hwnd);
+        }
+        Err(_) => {
+            drop(Box::from_raw(ptr));
+        }
+    }
+}
+
+unsafe fn refresh_chat(hwnd: HWND) {
+    let main_hwnd = chat_state(hwnd).main_hwnd;
+    let session_id = chat_state(hwnd).session_id.clone();
+    let messages = app_state(main_hwnd).store.recent_messages(&session_id, 30);
+    let list = GetDlgItem(Some(hwnd), ID_CHAT_LIST).unwrap_or_default();
+    SendMessageW(list, LB_RESETCONTENT, None, None);
+    for message in messages {
+        let short: String = message.content.chars().take(120).collect();
+        let label = format!("{}: {}", message.role, short);
+        let value = wide(&label);
+        SendMessageW(
+            list,
+            LB_ADDSTRING,
+            None,
+            Some(LPARAM(value.as_ptr() as isize)),
+        );
+    }
+}
+
+unsafe fn append_chat_message(hwnd: HWND, role: &str, content: &str) {
+    let state = chat_state(hwnd);
+    let app = app_state(state.main_hwnd);
+    let _ = app.store.append_message(&state.session_id, role, content);
+    refresh_chat(hwnd);
+}
+
+unsafe extern "system" fn chat_wndproc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match message {
+        WM_CREATE => {
+            let create = &*(lparam.0 as *const windows::Win32::UI::WindowsAndMessaging::CREATESTRUCTW);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
+            let hinstance = HINSTANCE(GetModuleHandleW(None).unwrap().0);
+            let list = make_control(hwnd, WC_LISTBOXW, "", ID_CHAT_LIST, 18, 18, 430, 260, WINDOW_STYLE(LBS_STANDARD as u32 | WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0), hinstance);
+            let input = make_control(hwnd, WC_EDITW, "", ID_CHAT_INPUT, 18, 292, 330, 26, WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | WS_BORDER.0), hinstance);
+            for (id, text, x, y) in [
+                (ID_CHAT_SEND, "发送", 360, 292),
+                (ID_CHAT_CLEAR, "清空上下文", 18, 330),
+                (ID_CHAT_CONFIRM, "确认提醒", 130, 330),
+                (ID_CHAT_CANCEL, "取消", 235, 330),
+                (ID_CHAT_CLOSE, "关闭", 340, 330),
+            ] {
+                let button = make_control(hwnd, WC_BUTTONW, text, id, x, y, 100, 28, WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | BS_PUSHBUTTON as u32), hinstance);
+                apply_control_font(hwnd, button);
+            }
+            for control in [list, input] {
+                apply_control_font(hwnd, control);
+            }
+            refresh_chat(hwnd);
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let id = (wparam.0 & 0xffff) as i32;
+            match id {
+                ID_CHAT_SEND => {
+                    let text = read_text(GetDlgItem(Some(hwnd), ID_CHAT_INPUT).unwrap_or_default());
+                    if text.trim().is_empty() {
+                        return LRESULT(0);
+                    }
+                    let state = chat_state(hwnd);
+                    let main_hwnd = state.main_hwnd;
+                    let session_id = state.session_id.clone();
+                    let app = app_state(main_hwnd);
+                    let config = app.ai_config.clone();
+                    if !config.enabled {
+                        append_chat_message(hwnd, "system", "AI 未启用，请先在 AI 设置中填写配置并启用。");
+                        return LRESULT(0);
+                    }
+                    let api_key = ai::get_api_key().unwrap_or_default();
+                    if api_key.trim().is_empty() {
+                        append_chat_message(hwnd, "system", "尚未保存 API Key，请先在 AI 设置中填写。");
+                        return LRESULT(0);
+                    }
+                    let _ = app.store.append_message(&session_id, "user", text.trim());
+                    let mut messages = vec![ChatPayload {
+                        role: "system".to_string(),
+                        content: ai::persona_prompt(&app.settings),
+                    }];
+                    for item in app.store.recent_messages(&session_id, 12) {
+                        messages.push(ChatPayload {
+                            role: item.role,
+                            content: item.content,
+                        });
+                    }
+                    refresh_chat(hwnd);
+                    SetWindowTextW(GetDlgItem(Some(hwnd), ID_CHAT_INPUT).unwrap_or_default(), w!(""));
+                    let (tx, rx) = mpsc::channel();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(ai::call(&config, &api_key, messages, true));
+                    });
+                    chat_state(hwnd).reply_rx = Some(rx);
+                    SetTimer(Some(hwnd), 2, 200, None);
+                }
+                ID_CHAT_CLEAR => {
+                    let state = chat_state(hwnd);
+                    let app = app_state(state.main_hwnd);
+                    let _ = app.store.clear_context(&state.session_id);
+                    refresh_chat(hwnd);
+                }
+                ID_CHAT_CONFIRM => {
+                    let pending = chat_state(hwnd).pending.take();
+                    if let Some((title, action)) = pending {
+                        let state = chat_state(hwnd);
+                        let app = app_state(state.main_hwnd);
+                        let _ = app.store.add_todo(
+                            &title,
+                            epoch_secs() + action.due_in_minutes * 60,
+                            "agent",
+                            true,
+                        );
+                        append_chat_message(
+                            hwnd,
+                            "system",
+                            &format!("已创建待办：{title}（{} 分钟后），可在待办窗口撤销。", action.due_in_minutes),
+                        );
+                    }
+                }
+                ID_CHAT_CANCEL => {
+                    if chat_state(hwnd).pending.take().is_some() {
+                        append_chat_message(hwnd, "system", "已取消这条待办建议。");
+                    }
+                }
+                ID_CHAT_CLOSE => {
+                    DestroyWindow(hwnd);
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            let state = chat_state(hwnd);
+            if let Some(rx) = &state.reply_rx {
+                if let Ok(result) = rx.try_recv() {
+                    state.reply_rx = None;
+                    let main_hwnd = state.main_hwnd;
+                    let session_id = state.session_id.clone();
+                    match result {
+                        Err(error) => {
+                            let app = app_state(main_hwnd);
+                            let _ = app.store.append_message(
+                                &session_id,
+                                "system",
+                                &format!("AI 服务不可用：{error}"),
+                            );
+                        }
+                        Ok(reply) => {
+                            let app = app_state(main_hwnd);
+                            if !reply.content.trim().is_empty() {
+                                let _ = app.store.append_message(
+                                    &session_id,
+                                    "assistant",
+                                    reply.content.trim(),
+                                );
+                            }
+                            for call in reply.tool_calls {
+                                if call.function.name == "create_todo" {
+                                    match ai::parse_todo_arguments(&call.function.arguments) {
+                                        Ok(action) => {
+                                            let title = action.title.clone();
+                                            let minutes = action.due_in_minutes;
+                                            chat_state(hwnd).pending = Some((title.clone(), action));
+                                            let app = app_state(main_hwnd);
+                                            let _ = app.store.append_message(
+                                                &session_id,
+                                                "system",
+                                                &format!("宠物建议创建待办：{title}（{minutes} 分钟后）。请点击“确认提醒”或“取消”。"),
+                                            );
+                                        }
+                                        Err(error) => {
+                                            let app = app_state(main_hwnd);
+                                            let _ = app.store.append_message(
+                                                &session_id,
+                                                "system",
+                                                &format!("待办指令参数无效：{error}"),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    refresh_chat(hwnd);
+                    let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(hwnd), 2);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ChatState;
+            if !ptr.is_null() {
+                let state = chat_state(hwnd);
+                app_state(state.main_hwnd).chat_hwnd = None;
+                let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(hwnd), 2);
+                drop(Box::from_raw(ptr));
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, message, wparam, lparam),
+    }
+}
+
+unsafe fn open_chat_window(main_hwnd: HWND, state: &mut AppState) {
+    if let Some(hwnd) = state.chat_hwnd {
+        let _ = SetForegroundWindow(hwnd);
+        return;
+    }
+    let session_id = match &state.chat_session_id {
+        Some(id) => id.clone(),
+        None => {
+            let id = state
+                .store
+                .create_session("当前会话", &state.settings.persona_id)
+                .unwrap_or_else(|_| "default".to_string());
+            state.chat_session_id = Some(id.clone());
+            id
+        }
+    };
+    let ptr = Box::into_raw(Box::new(ChatState {
+        main_hwnd,
+        session_id,
+        reply_rx: None,
+        pending: None,
+    }));
+    let hinstance = HINSTANCE(GetModuleHandleW(None).unwrap().0);
+    match CreateWindowExW(
+        Default::default(),
+        w!("DesktopPetChat"),
+        w!("和宠物聊天 - 桌面宠物助手"),
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+        280,
+        150,
+        480,
+        420,
+        None,
+        None,
+        Some(hinstance),
+        Some(ptr as *const c_void),
+    ) {
+        Ok(hwnd) => {
+            ShowWindow(hwnd, SW_SHOW);
+            state.chat_hwnd = Some(hwnd);
+        }
+        Err(_) => {
+            drop(Box::from_raw(ptr));
+        }
+    }
+}
+
 pub fn run() {
     unsafe {
         let hmodule = GetModuleHandleW(None).expect("module handle");
@@ -1200,9 +1776,11 @@ pub fn run() {
             ..Default::default()
         };
         RegisterClassW(&settings_class);
-        let extra_classes: [(windows::core::PCWSTR, WNDPROC); 2] = [
+        let extra_classes: [(windows::core::PCWSTR, WNDPROC); 4] = [
             (w!("DesktopPetWardrobe"), Some(wardrobe_wndproc)),
             (w!("DesktopPetTodo"), Some(todo_wndproc)),
+            (w!("DesktopPetAiSettings"), Some(ai_settings_wndproc)),
+            (w!("DesktopPetChat"), Some(chat_wndproc)),
         ];
         for (name, procedure) in extra_classes {
             RegisterClassW(&WNDCLASSW {
@@ -1232,13 +1810,18 @@ pub fn run() {
         let screen = GetDC(None);
         let (mem_dc, bitmap, bits) = create_canvas(screen, settings.window_size);
         ReleaseDC(None, screen);
+        let ai_config = config::load_ai_config();
         let mut state = Box::new(AppState {
             settings,
             pet,
             store,
+            ai_config,
+            chat_session_id: None,
             settings_hwnd: None,
             wardrobe_hwnd: None,
             todo_hwnd: None,
+            ai_settings_hwnd: None,
+            chat_hwnd: None,
             mem_dc,
             bitmap,
             bits,

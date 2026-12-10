@@ -20,6 +20,13 @@ pub struct Outfit {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct ChatMessage {
+    pub id: i64,
+    pub role: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Todo {
     pub id: String,
     pub title: String,
@@ -90,6 +97,27 @@ impl Store {
                  confirmed_at INTEGER,
                  done INTEGER NOT NULL DEFAULT 0,
                  created_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS chat_sessions (
+                 id TEXT PRIMARY KEY,
+                 persona_id TEXT NOT NULL,
+                 title TEXT NOT NULL,
+                 created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS chat_messages (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 session_id TEXT NOT NULL,
+                 role TEXT NOT NULL,
+                 content TEXT NOT NULL,
+                 token_count INTEGER NOT NULL DEFAULT 0,
+                 created_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS memory_context (
+                 session_id TEXT PRIMARY KEY,
+                 summary TEXT NOT NULL,
+                 last_message_id INTEGER NOT NULL DEFAULT 0,
+                 updated_at INTEGER NOT NULL
              );
              INSERT OR IGNORE INTO meta(key, value) VALUES ('points', '0');",
         )?;
@@ -339,6 +367,93 @@ impl Store {
         self.conn.execute("DELETE FROM todos WHERE id=?1", params![id])?;
         Ok(())
     }
+
+    pub fn create_session(&self, title: &str, persona_id: &str) -> Result<String> {
+        let id = unique_id("chat");
+        self.conn.execute(
+            "INSERT INTO chat_sessions(id,persona_id,title,created_at,updated_at)
+             VALUES (?1,?2,?3,?4,?4)",
+            params![id, persona_id, title, now_secs()],
+        )?;
+        Ok(id)
+    }
+
+    #[allow(dead_code)]
+    pub fn list_sessions(&self) -> Vec<(String, String)> {
+        self.conn
+            .prepare("SELECT id,title FROM chat_sessions ORDER BY updated_at DESC")
+            .and_then(|mut stmt| {
+                stmt.query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map(|rows| rows.filter_map(Result::ok).collect())
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn append_message(&self, session_id: &str, role: &str, content: &str) -> Result<i64> {
+        let tokens = (content.chars().count() / 4).max(1) as i64;
+        self.conn.execute(
+            "INSERT INTO chat_messages(session_id,role,content,token_count,created_at)
+             VALUES (?1,?2,?3,?4,?5)",
+            params![session_id, role, content, tokens, now_secs()],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        self.conn.execute(
+            "UPDATE chat_sessions SET updated_at=?1 WHERE id=?2",
+            params![now_secs(), session_id],
+        )?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO memory_context(session_id,summary,last_message_id,updated_at)
+             VALUES (?1,'',?2,?3)",
+            params![session_id, id, now_secs()],
+        )?;
+        Ok(id)
+    }
+
+    pub fn recent_messages(&self, session_id: &str, limit: usize) -> Vec<ChatMessage> {
+        let mut statement = self
+            .conn
+            .prepare(
+                "SELECT id,role,content FROM (
+                     SELECT id,role,content FROM chat_messages WHERE session_id=?1
+                     ORDER BY id DESC LIMIT ?2
+                 ) ORDER BY id ASC",
+            )
+            .unwrap();
+        statement
+            .query_map(params![session_id, limit as i64], |row| {
+                Ok(ChatMessage {
+                    id: row.get(0)?,
+                    role: row.get(1)?,
+                    content: row.get(2)?,
+                })
+            })
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect()
+    }
+
+    pub fn clear_context(&self, session_id: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM chat_messages WHERE session_id=?1",
+            params![session_id],
+        )?;
+        self.conn.execute(
+            "DELETE FROM memory_context WHERE session_id=?1",
+            params![session_id],
+        )?;
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn delete_session(&self, id: &str) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM chat_messages WHERE session_id=?1", params![id])?;
+        tx.execute("DELETE FROM memory_context WHERE session_id=?1", params![id])?;
+        tx.execute("DELETE FROM chat_sessions WHERE id=?1", params![id])?;
+        tx.commit()
+    }
 }
 
 #[cfg(test)]
@@ -379,6 +494,22 @@ mod tests {
         store.set_equipped("cat-hat", true).unwrap();
         store.set_equipped("cat-scarf", true).unwrap();
         assert_eq!(store.equipped(), vec!["cat-scarf".to_string()]);
+    }
+
+    #[test]
+    fn chat_context_keeps_recent_rounds_only() {
+        let store = memory_store();
+        let session = store.create_session("测试会话", "auto").unwrap();
+        for i in 0..8 {
+            store
+                .append_message(&session, "user", &format!("消息 {i}"))
+                .unwrap();
+        }
+        let recent = store.recent_messages(&session, 4);
+        assert_eq!(recent.len(), 4);
+        assert_eq!(recent[0].content, "消息 4");
+        store.clear_context(&session).unwrap();
+        assert!(store.recent_messages(&session, 4).is_empty());
     }
 
     #[test]

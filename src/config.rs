@@ -15,7 +15,19 @@ pub struct AppSettings {
     pub always_on_top: bool,
     pub auto_start: bool,
     pub position: (i32, i32),
+    #[serde(default)]
+    pub persona_id: String,
     pub version: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AiConfig {
+    pub api_url: String,
+    pub model: String,
+    pub temperature: f32,
+    pub max_tokens: u32,
+    pub timeout_ms: u64,
+    pub enabled: bool,
 }
 
 impl Default for AppSettings {
@@ -28,6 +40,7 @@ impl Default for AppSettings {
             always_on_top: true,
             auto_start: false,
             position: (120, 120),
+            persona_id: "auto".to_string(),
             version: 1,
         }
     }
@@ -64,6 +77,12 @@ pub fn sanitize(mut settings: AppSettings) -> AppSettings {
     };
     settings.window_size = settings.window_size.clamp(140, 420);
     settings.transparency = settings.transparency.clamp(20, 100);
+    let persona = settings.persona_id.trim();
+    settings.persona_id = if persona.is_empty() {
+        "auto".to_string()
+    } else {
+        persona.chars().take(32).collect()
+    };
     settings.version = 1;
     settings
 }
@@ -73,6 +92,50 @@ pub fn load_settings() -> AppSettings {
         Ok(bytes) => parse_settings(&bytes).unwrap_or_default(),
         Err(_) => AppSettings::default(),
     }
+}
+
+pub fn ai_config_path() -> PathBuf {
+    config_dir().join("ai_config.json")
+}
+
+impl Default for AiConfig {
+    fn default() -> Self {
+        Self {
+            api_url: String::new(),
+            model: String::new(),
+            temperature: 0.7,
+            max_tokens: 512,
+            timeout_ms: 20_000,
+            enabled: false,
+        }
+    }
+}
+
+pub fn sanitize_ai_config(config: AiConfig) -> AiConfig {
+    AiConfig {
+        api_url: config.api_url.trim().trim_end_matches('/').to_string(),
+        model: config.model.trim().to_string(),
+        temperature: config.temperature.clamp(0.0, 2.0),
+        max_tokens: config.max_tokens.clamp(64, 8192),
+        timeout_ms: config.timeout_ms.clamp(1_000, 120_000),
+        enabled: config.enabled,
+    }
+}
+
+pub fn load_ai_config() -> AiConfig {
+    match fs::read(ai_config_path()) {
+        Ok(bytes) => serde_json::from_slice::<AiConfig>(&bytes)
+            .map(sanitize_ai_config)
+            .unwrap_or_default(),
+        Err(_) => AiConfig::default(),
+    }
+}
+
+pub fn save_ai_config(config: &AiConfig) -> std::io::Result<()> {
+    let config = sanitize_ai_config(config.clone());
+    let dir = config_dir();
+    fs::create_dir_all(&dir)?;
+    fs::write(ai_config_path(), serde_json::to_vec_pretty(&config).unwrap())
 }
 
 pub fn save_settings(settings: &AppSettings) -> std::io::Result<()> {
@@ -119,6 +182,7 @@ mod tests {
             always_on_top: false,
             auto_start: false,
             position: (10, 20),
+            persona_id: String::new(),
             version: 0,
         };
         let clean = sanitize(settings);
@@ -145,6 +209,7 @@ mod tests {
             always_on_top: false,
             auto_start: true,
             position: (300, 400),
+            persona_id: "humor".to_string(),
             version: 1,
         };
         let bytes = serde_json::to_vec(&settings).unwrap();
