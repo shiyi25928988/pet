@@ -30,6 +30,61 @@ pub struct AiConfig {
     pub enabled: bool,
 }
 
+/// 记忆档位（评审 P1-1 / P2）：原 `memoryEnabled: bool` 无法表达三档语义。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum MemoryMode {
+    /// 不发送历史上下文、不落库，仅当前轮在内存。
+    Off,
+    /// 会话内存档，跨会话不复用（MVP 默认）。
+    #[default]
+    Session,
+    /// 长期偏好记忆，跨会话复用。**尚未实现**，当前按 `Session` 工作。
+    CrossSession,
+}
+
+impl MemoryMode {
+    /// 界面展示名（AI 设置窗口的记忆档位下拉项）。
+    pub fn label(self) -> &'static str {
+        match self {
+            MemoryMode::Off => "关闭（不保存对话）",
+            MemoryMode::Session => "会话内",
+            MemoryMode::CrossSession => "跨会话（尚未实现）",
+        }
+    }
+
+    /// 跨会话档落地前，按会话内语义执行。
+    pub fn effective(self) -> MemoryMode {
+        match self {
+            MemoryMode::CrossSession => MemoryMode::Session,
+            other => other,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MemorySettings {
+    pub memory_mode: MemoryMode,
+    /// 上下文保留的最近轮数（1 轮 = 1 条 user + 1 条 assistant）。
+    pub max_context_rounds: u32,
+    /// 上下文 token 上限，按 `ChatMessage.token_count` 从新到旧裁剪。
+    pub max_context_tokens: u32,
+    /// 摘要机制开关。摘要属 `TODO.md` C5，尚未实现，字段仅占位。
+    #[serde(default)]
+    pub summary_enabled: bool,
+}
+
+impl Default for MemorySettings {
+    fn default() -> Self {
+        Self {
+            memory_mode: MemoryMode::Session,
+            max_context_rounds: 12,
+            max_context_tokens: 3_000,
+            summary_enabled: false,
+        }
+    }
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -138,6 +193,35 @@ pub fn save_ai_config(config: &AiConfig) -> std::io::Result<()> {
     fs::write(ai_config_path(), serde_json::to_vec_pretty(&config).unwrap())
 }
 
+pub fn memory_settings_path() -> PathBuf {
+    config_dir().join("memory_settings.json")
+}
+
+pub fn sanitize_memory_settings(mut settings: MemorySettings) -> MemorySettings {
+    settings.max_context_rounds = settings.max_context_rounds.clamp(1, 50);
+    settings.max_context_tokens = settings.max_context_tokens.clamp(500, 32_000);
+    settings
+}
+
+pub fn load_memory_settings() -> MemorySettings {
+    match fs::read(memory_settings_path()) {
+        Ok(bytes) => serde_json::from_slice::<MemorySettings>(&bytes)
+            .map(sanitize_memory_settings)
+            .unwrap_or_default(),
+        Err(_) => MemorySettings::default(),
+    }
+}
+
+pub fn save_memory_settings(settings: &MemorySettings) -> std::io::Result<()> {
+    let settings = sanitize_memory_settings(settings.clone());
+    let dir = config_dir();
+    fs::create_dir_all(&dir)?;
+    fs::write(
+        memory_settings_path(),
+        serde_json::to_vec_pretty(&settings).unwrap(),
+    )
+}
+
 pub fn save_settings(settings: &AppSettings) -> std::io::Result<()> {
     let settings = sanitize(settings.clone());
     let dir = config_dir();
@@ -214,5 +298,36 @@ mod tests {
         };
         let bytes = serde_json::to_vec(&settings).unwrap();
         assert_eq!(parse_settings(&bytes), Some(settings));
+    }
+
+    #[test]
+    fn memory_mode_serialises_as_kebab_case() {
+        let settings = MemorySettings {
+            memory_mode: MemoryMode::CrossSession,
+            max_context_rounds: 8,
+            max_context_tokens: 2_000,
+            summary_enabled: false,
+        };
+        let text = serde_json::to_string(&settings).unwrap();
+        assert!(text.contains("\"cross-session\""));
+        assert_eq!(
+            serde_json::from_str::<MemorySettings>(&text).unwrap(),
+            settings
+        );
+        assert_eq!(MemoryMode::default(), MemoryMode::Session);
+        assert_eq!(MemoryMode::CrossSession.effective(), MemoryMode::Session);
+    }
+
+    #[test]
+    fn memory_settings_are_clamped() {
+        let settings = sanitize_memory_settings(MemorySettings {
+            memory_mode: MemoryMode::Off,
+            max_context_rounds: 0,
+            max_context_tokens: 10,
+            summary_enabled: true,
+        });
+        assert_eq!(settings.max_context_rounds, 1);
+        assert_eq!(settings.max_context_tokens, 500);
+        assert_eq!(settings.memory_mode, MemoryMode::Off);
     }
 }

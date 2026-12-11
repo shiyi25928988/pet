@@ -21,21 +21,27 @@ pub enum PetTick {
     Move(i32),
 }
 
-pub struct PetState {
+/// 运行期宠物表现体：行为状态、动画帧与渲染缓存。
+///
+/// 命名与《开发指导文档 v1.1》对齐（评审 P2 消歧）：
+/// - 运行期行为状态叫 [`BehaviorState`]；
+/// - 持久化档案叫 `PetProfileState`（当前由 `AppSettings` 与 `owned_items` 表承担）。
+pub struct PetActor {
     state: BehaviorState,
     frame: u64,
     last_interaction: Instant,
     direction: i32,
+    /// 已穿戴装扮的**渲染缓存**，唯一真源是 `owned_items.equipped`。
     equipped: Vec<String>,
 }
 
-impl Default for PetState {
+impl Default for PetActor {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl PetState {
+impl PetActor {
     pub fn new() -> Self {
         Self {
             state: BehaviorState::Idle,
@@ -250,7 +256,7 @@ unsafe fn draw_outfits(hdc: HDC, size: u32, pet_type: &str, equipped: &[String])
     }
 }
 
-pub unsafe fn render_pet(hdc: HDC, bits: *mut u8, settings: &AppSettings, pet: &PetState) {
+pub unsafe fn render_pet(hdc: HDC, bits: *mut u8, settings: &AppSettings, pet: &PetActor) {
     let size = settings.window_size as usize;
     if bits.is_null() {
         return;
@@ -301,7 +307,7 @@ mod tests {
 
     #[test]
     fn interaction_resets_to_interact_state() {
-        let mut pet = PetState::new();
+        let mut pet = PetActor::new();
         pet.notify_interaction();
         assert_eq!(pet.state(), BehaviorState::Interact);
         let _ = pet.tick(Instant::now());
@@ -309,7 +315,7 @@ mod tests {
 
     #[test]
     fn long_idle_enters_sleep() {
-        let mut pet = PetState::new();
+        let mut pet = PetActor::new();
         pet.last_interaction = Instant::now() - Duration::from_secs(120);
         let _ = pet.tick(Instant::now());
         assert_eq!(pet.state(), BehaviorState::Sleep);

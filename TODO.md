@@ -15,10 +15,14 @@
 
 ## B · 可直接执行（无前置决策）
 
-- [ ] **B1** 备份恢复机制（R4）：SQLite 开启 WAL + 启动时 `PRAGMA integrity_check` + 每日首次启动备份 db 至 `backup/` 保留 7 份，损坏时按"最近备份 → 默认值"恢复并提示
-- [ ] **B2** P2 一致性修订（R5）：`test_ai_connection(config)` 补入参、`build_system_prompt` 改 `Result`、`PetState`/`State` 消歧、`equippedItems` 双写收敛、`ChatMessage` 增 `tokenCount`、术语统一（Outfit / Skin / Theme）
-- [ ] **B3** 记忆三档切换的配置与 UI 骨架（off / session / cross-session），为 A3 落地铺路，不实现 cross-session 本身
-- [ ] **B4** 美术资源契约文档：尺寸、锚点、帧率、命名、`bodyPart/layer` 枚举——A1 选 B/C 的前置，写出来不依赖决策
+- [x] **B1** 备份恢复机制（R4）：SQLite 开启 WAL + 启动时 `PRAGMA integrity_check` + 每日首次启动备份 db 至 `backup/` 保留 7 份，损坏时按"最近备份 → 默认值"恢复并提示
+  - 落地：`src/backup.rs`（完整性检查 / 每日备份 / 保留 7 份 / 损坏隔离与恢复）+ `Store::open_with_recovery`；备份走 SQLite 在线备份 API 并收敛为单文件；恢复失败或无备份时退化为内存库并弹窗提示，损坏文件另存为 `pet.db.corrupt-*`
+- [x] **B2** P2 一致性修订（R5）：`test_ai_connection(config)` 补入参、`build_system_prompt` 改 `Result`、`PetState`/`State` 消歧、`equippedItems` 双写收敛、`ChatMessage` 增 `tokenCount`、术语统一（Outfit / Skin / Theme）
+  - 落地：`ai::test_ai_connection(config, key)` + 错误脱敏；`ai::build_system_prompt` 未知角色返回 `Err`；`PetState` → `PetActor`（运行期表现体，与 `BehaviorState` / `PetProfileState` 区分）；装扮渲染缓存统一由 `refresh_equipped_cache` 从 `owned_items.equipped` 派生；`ChatMessage.token_count` + `Store::context_messages`（按轮数与 token 上限裁剪）；`OutfitCategory` 枚举 + 旧值迁移
+- [x] **B3** 记忆三档切换的配置与 UI 骨架（off / session / cross-session），为 A3 落地铺路，不实现 cross-session 本身
+  - 落地：`config::MemorySettings` / `MemoryMode`（`memory_settings.json`）+ AI 设置窗口的记忆档位、上下文轮数、上下文 token 上限；`off` 档不落库不带历史（聊天窗口内存态显示），`cross-session` 可选但按会话内工作并在界面明示未实现
+- [x] **B4** 美术资源契约文档：尺寸、锚点、帧率、命名、`bodyPart/layer` 枚举——A1 选 B/C 的前置，写出来不依赖决策
+  - 落地：`桌面宠物助手_美术资源契约.md`（本体帧序列、装扮图层、manifest 字段、导入安全边界、验收清单）
 
 ## C · 待启动（依赖 A/B 结论，按推荐打包节奏）
 

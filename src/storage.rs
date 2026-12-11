@@ -1,16 +1,55 @@
+use crate::backup;
 use crate::config;
 use rusqlite::{params, Connection, OptionalExtension, Result};
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub struct Store {
     conn: Connection,
+    path: PathBuf,
+}
+
+/// 装扮类别（评审 P2 术语统一）：装扮 / 皮肤 / 主题。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutfitCategory {
+    Outfit,
+    Skin,
+    Theme,
+}
+
+impl OutfitCategory {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OutfitCategory::Outfit => "outfit",
+            OutfitCategory::Skin => "skin",
+            OutfitCategory::Theme => "theme",
+        }
+    }
+
+    /// 界面展示名。
+    pub fn label(self) -> &'static str {
+        match self {
+            OutfitCategory::Outfit => "装扮",
+            OutfitCategory::Skin => "皮肤",
+            OutfitCategory::Theme => "主题",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "outfit" => Some(OutfitCategory::Outfit),
+            "skin" => Some(OutfitCategory::Skin),
+            "theme" => Some(OutfitCategory::Theme),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Outfit {
     pub id: String,
     pub name: String,
-    pub category: String,
+    pub category: OutfitCategory,
     pub target_pet: String,
     pub price: i64,
     pub layer: i32,
@@ -24,6 +63,8 @@ pub struct ChatMessage {
     pub id: i64,
     pub role: String,
     pub content: String,
+    /// 写入时估算的 token 数（评审 P2 新增），用于按 token 控制上下文长度。
+    pub token_count: i64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -51,16 +92,103 @@ fn unique_id(prefix: &str) -> String {
     format!("{prefix}-{nanos}")
 }
 
+fn display_name(path: &Path) -> String {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("备份文件")
+        .to_string()
+}
+
 impl Store {
-    pub fn open() -> Result<Self> {
+    /// 打开（或创建）本地数据库，并在启动时完成完整性检查、损坏恢复与每日备份。
+    /// 返回数据库以及需要提示用户的信息（`None` 表示一切正常）。
+    pub fn open_with_recovery() -> (Self, Option<String>) {
         let dir = config::config_dir();
-        std::fs::create_dir_all(&dir).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-        let store = Self::open_path(dir.join("pet.db"))?;
-        Ok(store)
+        if let Err(error) = std::fs::create_dir_all(&dir) {
+            return (
+                Self::memory_store(),
+                Some(format!(
+                    "无法创建数据目录（{error}），本次运行使用内存数据，不会保存。"
+                )),
+            );
+        }
+        let db_path = dir.join("pet.db");
+        let backup_dir = backup::backup_dir_for(&db_path);
+        let mut notice = None;
+        if let Some(recovery) = backup::recover_if_corrupt(&db_path, &backup_dir, now_secs()) {
+            notice = Some(match (&recovery.restored_from, &recovery.quarantined) {
+                (Some(source), _) => format!(
+                    "检测到本地数据损坏，已从备份 {} 恢复。",
+                    display_name(source)
+                ),
+                (None, Some(saved)) => format!(
+                    "检测到本地数据损坏且没有可用备份，已重置为默认数据；损坏文件已另存为 {}。",
+                    display_name(saved)
+                ),
+                (None, None) => {
+                    "检测到本地数据损坏且没有可用备份，已重置为默认数据。".to_string()
+                }
+            });
+        }
+        let store = match Self::open_path(db_path.clone()) {
+            Ok(store) => store,
+            Err(error) => {
+                // 恢复后仍打不开：隔离现场并退回内存库，保证宠物本体功能可用。
+                let saved = backup::quarantine(&db_path, now_secs());
+                let detail = match saved {
+                    Some(path) => format!("损坏文件已另存为 {}。", display_name(&path)),
+                    None => String::new(),
+                };
+                notice = Some(format!(
+                    "本地数据库无法打开（{error}），本次运行使用内存数据，不会保存。{detail}"
+                ));
+                Self::memory_store()
+            }
+        };
+        let _ = store.ensure_daily_backup();
+        (store, notice)
     }
 
-    pub fn open_path(path: std::path::PathBuf) -> Result<Self> {
-        let conn = Connection::open(path)?;
+    /// 内存数据库：用于启动兜底与单元测试，不落盘。
+    pub fn memory_store() -> Self {
+        Self::open_path(PathBuf::from(":memory:")).expect("内存数据库")
+    }
+
+    pub fn is_persistent(&self) -> bool {
+        self.path.as_os_str() != ":memory:"
+    }
+
+    /// 每日首次启动生成一份备份并清理旧备份；返回新生成的备份路径。
+    pub fn ensure_daily_backup(&self) -> Option<PathBuf> {
+        if !self.is_persistent() {
+            return None;
+        }
+        let dir = backup::backup_dir_for(&self.path);
+        std::fs::create_dir_all(&dir).ok()?;
+        let now = now_secs();
+        if backup::has_backup_for_day(&dir, &backup::day_stamp(now)) {
+            return None;
+        }
+        let target = dir.join(format!("pet-{}.db", backup::timestamp(now)));
+        // 在线备份 API：WAL 模式下也能拿到一致性快照。
+        if self
+            .conn
+            .backup(rusqlite::MAIN_DB, &target, rusqlite::backup::NO_PROGRESS)
+            .is_err()
+        {
+            let _ = std::fs::remove_file(&target);
+            return None;
+        }
+        if !backup::seal_backup(&target) {
+            let _ = std::fs::remove_file(&target);
+            return None;
+        }
+        backup::prune(&dir, backup::KEEP_BACKUPS);
+        Some(target)
+    }
+
+    pub fn open_path(path: PathBuf) -> Result<Self> {
+        let conn = Connection::open(&path)?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA foreign_keys=ON;
@@ -119,15 +247,18 @@ impl Store {
                  last_message_id INTEGER NOT NULL DEFAULT 0,
                  updated_at INTEGER NOT NULL
              );
-             INSERT OR IGNORE INTO meta(key, value) VALUES ('points', '0');",
+             INSERT OR IGNORE INTO meta(key, value) VALUES ('points', '0');
+             -- 术语统一（评审 P2）：category 收敛为 outfit / skin / theme，旧值按装扮处理。
+             UPDATE outfits SET category='outfit'
+              WHERE category NOT IN ('outfit','skin','theme');",
         )?;
         let seeds = [
-            ("cat-hat", "小猫帽", "帽子", "cat", 5, 3, "head"),
-            ("cat-scarf", "小猫围巾", "围巾", "cat", 8, 2, "body"),
-            ("cat-glasses", "小猫眼镜", "配饰", "cat", 12, 4, "head"),
-            ("dog-hat", "小狗帽", "帽子", "dog", 5, 3, "head"),
-            ("dog-scarf", "小狗围巾", "围巾", "dog", 8, 2, "body"),
-            ("dog-glasses", "小狗眼镜", "配饰", "dog", 12, 4, "head"),
+            ("cat-hat", "小猫帽", OutfitCategory::Outfit.as_str(), "cat", 5, 3, "head"),
+            ("cat-scarf", "小猫围巾", OutfitCategory::Outfit.as_str(), "cat", 8, 2, "body"),
+            ("cat-glasses", "小猫眼镜", OutfitCategory::Outfit.as_str(), "cat", 12, 4, "head"),
+            ("dog-hat", "小狗帽", OutfitCategory::Outfit.as_str(), "dog", 5, 3, "head"),
+            ("dog-scarf", "小狗围巾", OutfitCategory::Outfit.as_str(), "dog", 8, 2, "body"),
+            ("dog-glasses", "小狗眼镜", OutfitCategory::Outfit.as_str(), "dog", 12, 4, "head"),
         ];
         for seed in seeds {
             conn.execute(
@@ -136,7 +267,7 @@ impl Store {
                 params![seed.0, seed.1, seed.2, seed.3, seed.4, seed.5, seed.6],
             )?;
         }
-        Ok(Self { conn })
+        Ok(Self { conn, path })
     }
 
     pub fn balance(&self) -> i64 {
@@ -217,7 +348,8 @@ impl Store {
                 Ok(Outfit {
                     id: row.get(0)?,
                     name: row.get(1)?,
-                    category: row.get(2)?,
+                    category: OutfitCategory::parse(&row.get::<_, String>(2)?)
+                        .unwrap_or(OutfitCategory::Outfit),
                     target_pet: row.get(3)?,
                     price: row.get(4)?,
                     layer: row.get(5)?,
@@ -415,8 +547,8 @@ impl Store {
         let mut statement = self
             .conn
             .prepare(
-                "SELECT id,role,content FROM (
-                     SELECT id,role,content FROM chat_messages WHERE session_id=?1
+                "SELECT id,role,content,token_count FROM (
+                     SELECT id,role,content,token_count FROM chat_messages WHERE session_id=?1
                      ORDER BY id DESC LIMIT ?2
                  ) ORDER BY id ASC",
             )
@@ -427,11 +559,64 @@ impl Store {
                     id: row.get(0)?,
                     role: row.get(1)?,
                     content: row.get(2)?,
+                    token_count: row.get(3)?,
                 })
             })
             .unwrap()
             .filter_map(Result::ok)
             .collect()
+    }
+
+    /// 构造发送给模型的上下文：最近 `rounds` 轮（1 轮 = 1 条 user 消息 + 其后的回复），
+    /// 并按 `max_tokens` 从新到旧裁剪；最新一条消息始终保留，避免当前提问被丢掉。
+    pub fn context_messages(&self, session_id: &str, rounds: usize, max_tokens: i64) -> Vec<ChatMessage> {
+        if rounds == 0 {
+            return Vec::new();
+        }
+        // 多取一些候选：system 消息不计入轮数，避免窗口过窄。
+        let window = (rounds * 4 + 8) as i64;
+        let candidates: Vec<ChatMessage> = self
+            .conn
+            .prepare(
+                "SELECT id,role,content,token_count FROM (
+                     SELECT id,role,content,token_count FROM chat_messages WHERE session_id=?1
+                     ORDER BY id DESC LIMIT ?2
+                 ) ORDER BY id ASC",
+            )
+            .and_then(|mut statement| {
+                statement
+                    .query_map(params![session_id, window], |row| {
+                        Ok(ChatMessage {
+                            id: row.get(0)?,
+                            role: row.get(1)?,
+                            content: row.get(2)?,
+                            token_count: row.get(3)?,
+                        })
+                    })
+                    .map(|rows| rows.filter_map(Result::ok).collect())
+            })
+            .unwrap_or_default();
+
+        // 从新到旧回溯：每遇到一条 user 消息就收束一轮；收满 rounds 轮后，
+        // 更早的消息无论角色都属于被丢弃的旧轮次，立即停止。
+        let mut picked: Vec<ChatMessage> = Vec::new();
+        let mut user_rounds = 0usize;
+        let mut tokens = 0i64;
+        for message in candidates.into_iter().rev() {
+            if user_rounds >= rounds {
+                break;
+            }
+            if !picked.is_empty() && tokens + message.token_count > max_tokens {
+                break;
+            }
+            tokens += message.token_count;
+            if message.role == "user" {
+                user_rounds += 1;
+            }
+            picked.push(message);
+        }
+        picked.reverse();
+        picked
     }
 
     pub fn clear_context(&self, session_id: &str) -> Result<()> {
@@ -459,9 +644,23 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
 
     fn memory_store() -> Store {
-        Store::open_path(std::path::PathBuf::from(":memory:")).unwrap()
+        Store::memory_store()
+    }
+
+    fn temp_db(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let unique = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("dpa-store-{tag}-{nanos}-{unique}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("pet.db")
     }
 
     #[test]
@@ -519,5 +718,93 @@ mod tests {
         assert_eq!(store.due_todos().len(), 1);
         store.complete_todo(&id).unwrap();
         assert!(store.due_todos().is_empty());
+    }
+
+    #[test]
+    fn messages_carry_token_counts() {
+        let store = memory_store();
+        let session = store.create_session("测试会话", "auto").unwrap();
+        store
+            .append_message(&session, "user", "这是一段用于估算 token 的中文内容")
+            .unwrap();
+        let messages = store.recent_messages(&session, 4);
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].token_count > 0);
+    }
+
+    #[test]
+    fn context_is_limited_by_rounds_and_tokens() {
+        let store = memory_store();
+        let session = store.create_session("测试会话", "auto").unwrap();
+        for i in 0..5 {
+            store
+                .append_message(&session, "user", &format!("提问 {i}"))
+                .unwrap();
+            store
+                .append_message(&session, "assistant", &format!("回答 {i}"))
+                .unwrap();
+        }
+        // 只保留最近 2 轮 = 4 条消息
+        let by_rounds = store.context_messages(&session, 2, 100_000);
+        assert_eq!(by_rounds.len(), 4);
+        assert_eq!(by_rounds[0].content, "提问 3");
+        assert_eq!(by_rounds[3].content, "回答 4");
+
+        // token 上限很紧时只保留最新消息，且当前提问不会被丢掉
+        let by_tokens = store.context_messages(&session, 12, 1);
+        assert_eq!(by_tokens.len(), 1);
+        assert_eq!(by_tokens[0].content, "回答 4");
+
+        assert!(store.context_messages(&session, 0, 100_000).is_empty());
+    }
+
+    #[test]
+    fn legacy_outfit_category_is_normalised() {
+        let db = temp_db("category");
+        {
+            let store = Store::open_path(db.clone()).unwrap();
+            store
+                .conn
+                .execute(
+                    "INSERT INTO outfits(id,name,category,target_pet,price,layer,body_part)
+                     VALUES ('legacy','旧装扮','帽子','cat',1,1,'head')",
+                    [],
+                )
+                .unwrap();
+        }
+        let reopened = Store::open_path(db.clone()).unwrap();
+        let outfits = reopened.list_outfits("cat");
+        let legacy = outfits.iter().find(|o| o.id == "legacy").unwrap();
+        assert_eq!(legacy.category, OutfitCategory::Outfit);
+        assert!(outfits
+            .iter()
+            .all(|o| matches!(o.category, OutfitCategory::Outfit)));
+        let _ = std::fs::remove_dir_all(db.parent().unwrap());
+    }
+
+    #[test]
+    fn daily_backup_runs_once_per_day() {
+        let db = temp_db("backup");
+        let store = Store::open_path(db.clone()).unwrap();
+        store.add_points(7, "测试").unwrap();
+
+        let first = store.ensure_daily_backup().expect("首次启动应生成备份");
+        assert!(first.exists());
+        assert!(backup::integrity_ok(&first));
+        assert!(
+            store.ensure_daily_backup().is_none(),
+            "同一天再次启动不应重复备份"
+        );
+
+        let dir = backup::backup_dir_for(&db);
+        assert_eq!(backup::list_backups(&dir).len(), 1);
+        let _ = std::fs::remove_dir_all(db.parent().unwrap());
+    }
+
+    #[test]
+    fn memory_store_is_not_persistent() {
+        let store = memory_store();
+        assert!(!store.is_persistent());
+        assert!(store.ensure_daily_backup().is_none());
     }
 }

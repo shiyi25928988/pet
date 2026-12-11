@@ -3,6 +3,7 @@
 
 mod ai;
 mod app;
+mod backup;
 mod config;
 mod pet;
 mod storage;

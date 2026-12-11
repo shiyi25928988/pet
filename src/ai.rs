@@ -58,17 +58,50 @@ pub fn clear_api_key() -> Result<(), String> {
     }
 }
 
-pub fn persona_prompt(settings: &AppSettings) -> String {
+/// 可选的角色设定 ID（与设置窗口的下拉项一一对应）。
+pub const PERSONA_IDS: [&str; 5] = ["auto", "cute", "energetic", "helper", "humor"];
+
+/// 角色设定下拉项的展示名，顺序与 [`PERSONA_IDS`] 一致。
+pub const PERSONA_LABELS: [&str; 5] = [
+    "自动（按宠物类型）",
+    "可爱猫",
+    "活泼狗",
+    "助手模式",
+    "幽默模式",
+];
+
+/// 固定安全约束段：拼接在 persona 之后，不受角色设定影响（评审 P1-8）。
+const SAFETY_SEGMENT: &str = "你是用户本机上的桌面伙伴，不声称拥有跨设备能力，不要求用户提供密码或密钥。";
+
+/// 组装 system prompt：角色设定段 + 固定安全约束段。
+/// 角色设定不存在时返回 `Err`（评审 P2），不再静默回退。
+pub fn build_system_prompt(settings: &AppSettings) -> Result<String, String> {
     let name = &settings.pet_name;
     let base = match settings.persona_id.as_str() {
+        "auto" if settings.pet_type == "dog" => {
+            format!("你是{name}，一只热情友善的桌面狗。回答简短自然。")
+        }
+        "auto" => format!("你是{name}，一只温柔可爱的桌面猫。回答简短自然，偶尔带“喵～”。"),
         "cute" => format!("你是{name}，一只温柔可爱的桌面猫。说话轻松、偶尔带“喵～”，简短友好。"),
         "energetic" => format!("你是{name}，一只热情活泼的桌面狗。说话有精神，偶尔带“汪！”。"),
         "helper" => format!("你是{name}，一只冷静专业的桌面助手。回答简洁、准确、不啰嗦。"),
         "humor" => format!("你是{name}，一只幽默的桌面宠物。语气轻松有趣，但不要过度玩闹。"),
-        _ if settings.pet_type == "dog" => format!("你是{name}，一只热情友善的桌面狗。回答简短自然。"),
-        _ => format!("你是{name}，一只温柔可爱的桌面猫。回答简短自然，偶尔带“喵～”。"),
+        other => {
+            return Err(format!(
+                "未知的说话风格「{other}」，请在设置中重新选择。"
+            ));
+        }
     };
-    format!("{base}\n你是用户本机上的桌面伙伴，不声称拥有跨设备能力，不要求用户提供密码或密钥。")
+    Ok(format!("{base}\n{SAFETY_SEGMENT}"))
+}
+
+/// 脱敏：任何回显给用户的错误文本都不得带出 API Key（评审 P1-2）。
+fn redact(secret: &str, text: &str) -> String {
+    let secret = secret.trim();
+    if secret.len() < 4 {
+        return text.to_string();
+    }
+    text.replace(secret, "***")
 }
 
 fn endpoint(config: &AiConfig) -> String {
@@ -81,6 +114,25 @@ fn endpoint(config: &AiConfig) -> String {
 }
 
 pub fn call(
+    config: &AiConfig,
+    api_key: &str,
+    messages: Vec<ChatPayload>,
+    enable_tools: bool,
+) -> Result<AiReply, String> {
+    call_inner(config, api_key, messages, enable_tools)
+        .map_err(|error| redact(api_key, &error))
+}
+
+/// 测试连接（评审 P2：补入参）。使用最小探测请求，不启用工具调用。
+pub fn test_ai_connection(config: &AiConfig, api_key: &str) -> Result<AiReply, String> {
+    let messages = vec![ChatPayload {
+        role: "user".to_string(),
+        content: "请只回复：连接正常".to_string(),
+    }];
+    call(config, api_key, messages, false)
+}
+
+fn call_inner(
     config: &AiConfig,
     api_key: &str,
     messages: Vec<ChatPayload>,
@@ -215,13 +267,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn persona_prompt_uses_name_and_pet_type() {
+    fn system_prompt_uses_name_and_pet_type() {
         let mut settings = AppSettings::default();
         settings.pet_name = "旺财".to_string();
         settings.pet_type = "dog".to_string();
         settings.persona_id = "auto".to_string();
-        assert!(persona_prompt(&settings).contains("旺财"));
-        assert!(persona_prompt(&settings).contains("狗"));
+        let prompt = build_system_prompt(&settings).unwrap();
+        assert!(prompt.contains("旺财"));
+        assert!(prompt.contains("狗"));
+        assert!(prompt.contains("不要求用户提供密码或密钥"), "固定安全段必须保留");
+    }
+
+    #[test]
+    fn unknown_persona_is_rejected() {
+        let mut settings = AppSettings::default();
+        settings.persona_id = "dragon".to_string();
+        let error = build_system_prompt(&settings).unwrap_err();
+        assert!(error.contains("dragon"));
+        for id in PERSONA_IDS {
+            settings.persona_id = id.to_string();
+            assert!(build_system_prompt(&settings).is_ok(), "{id} 应为合法角色");
+        }
+    }
+
+    #[test]
+    fn redact_masks_the_api_key() {
+        assert_eq!(redact("sk-123456", "请求失败：sk-123456"), "请求失败：***");
+        assert_eq!(redact("abc", "短密钥不脱敏"), "短密钥不脱敏");
+    }
+
+    #[test]
+    fn test_connection_reports_missing_config() {
+        let config = AiConfig::default();
+        assert!(test_ai_connection(&config, "key").is_err());
     }
 
     #[test]
