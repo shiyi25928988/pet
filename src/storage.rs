@@ -56,6 +56,8 @@ pub struct Outfit {
     pub body_part: String,
     pub owned: bool,
     pub equipped: bool,
+    /// 资源包导入的装扮图片路径；内置程序化装扮为 `None`。
+    pub asset_path: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -210,7 +212,8 @@ impl Store {
                  target_pet TEXT NOT NULL,
                  price INTEGER NOT NULL,
                  layer INTEGER NOT NULL,
-                 body_part TEXT NOT NULL
+                 body_part TEXT NOT NULL,
+                 asset_path TEXT
              );
              CREATE TABLE IF NOT EXISTS owned_items (
                  outfit_id TEXT PRIMARY KEY REFERENCES outfits(id),
@@ -252,6 +255,15 @@ impl Store {
              UPDATE outfits SET category='outfit'
               WHERE category NOT IN ('outfit','skin','theme');",
         )?;
+        // 旧库迁移：outfits 表补 asset_path 列（装扮资源包导入需要）。
+        let has_asset_path = conn
+            .prepare("PRAGMA table_info(outfits)")?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .filter_map(Result::ok)
+            .any(|name| name == "asset_path");
+        if !has_asset_path {
+            conn.execute_batch("ALTER TABLE outfits ADD COLUMN asset_path TEXT;")?;
+        }
         let seeds = [
             ("cat-hat", "小猫帽", OutfitCategory::Outfit.as_str(), "cat", 5, 3, "head"),
             ("cat-scarf", "小猫围巾", OutfitCategory::Outfit.as_str(), "cat", 8, 2, "body"),
@@ -337,7 +349,8 @@ impl Store {
             .prepare(
                 "SELECT o.id,o.name,o.category,o.target_pet,o.price,o.layer,o.body_part,
                         CASE WHEN i.outfit_id IS NULL THEN 0 ELSE 1 END,
-                        COALESCE(i.equipped,0)
+                        COALESCE(i.equipped,0),
+                        o.asset_path
                  FROM outfits o LEFT JOIN owned_items i ON i.outfit_id=o.id
                  WHERE o.target_pet=?1 OR o.target_pet='all'
                  ORDER BY o.price,o.id",
@@ -356,11 +369,62 @@ impl Store {
                     body_part: row.get(6)?,
                     owned: row.get::<_, i32>(7)? != 0,
                     equipped: row.get::<_, i32>(8)? != 0,
+                    asset_path: row.get(9)?,
                 })
             })
             .unwrap()
             .filter_map(Result::ok)
             .collect()
+    }
+
+    /// 登记资源包导入的装扮。同 ID 覆盖定义，但**保留**持有与穿戴状态。
+    pub fn register_outfits(&self, items: &[crate::pack::ImportedOutfit]) -> Result<usize> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut count = 0;
+        for item in items {
+            tx.execute(
+                "INSERT INTO outfits(id,name,category,target_pet,price,layer,body_part,asset_path)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
+                 ON CONFLICT(id) DO UPDATE SET
+                    name=excluded.name,
+                    category=excluded.category,
+                    target_pet=excluded.target_pet,
+                    price=excluded.price,
+                    layer=excluded.layer,
+                    body_part=excluded.body_part,
+                    asset_path=excluded.asset_path",
+                params![
+                    item.id,
+                    item.name,
+                    item.category,
+                    item.target_pet,
+                    item.price,
+                    item.layer,
+                    item.body_part,
+                    item.asset_path
+                ],
+            )?;
+            count += 1;
+        }
+        tx.commit()?;
+        Ok(count)
+    }
+
+    /// 已登记的装扮图片（ID → 路径），供资源库加载。
+    pub fn outfit_assets(&self) -> Vec<(String, PathBuf)> {
+        self.conn
+            .prepare("SELECT id, asset_path FROM outfits WHERE asset_path IS NOT NULL")
+            .and_then(|mut statement| {
+                statement
+                    .query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            PathBuf::from(row.get::<_, String>(1)?),
+                        ))
+                    })
+                    .map(|rows| rows.filter_map(Result::ok).collect())
+            })
+            .unwrap_or_default()
     }
 
     pub fn buy_outfit(&self, id: &str) -> Result<bool> {
@@ -401,13 +465,8 @@ impl Store {
         Ok(true)
     }
 
+    /// 穿戴 / 卸下单件装扮。多件可同时穿戴，叠加顺序由 `layer` 决定（契约要求）。
     pub fn set_equipped(&self, id: &str, equip: bool) -> Result<()> {
-        if equip {
-            self.conn.execute(
-                "UPDATE owned_items SET equipped=0 WHERE equipped=1",
-                [],
-            )?;
-        }
         self.conn.execute(
             "UPDATE owned_items SET equipped=?1 WHERE outfit_id=?2",
             params![if equip { 1 } else { 0 }, id],
@@ -415,9 +474,15 @@ impl Store {
         Ok(())
     }
 
+    /// 已穿戴装扮 ID，按 `layer` 升序（数值越大越靠上层），保证叠加顺序稳定。
     pub fn equipped(&self) -> Vec<String> {
         self.conn
-            .prepare("SELECT outfit_id FROM owned_items WHERE equipped=1")
+            .prepare(
+                "SELECT i.outfit_id FROM owned_items i
+                 JOIN outfits o ON o.id = i.outfit_id
+                 WHERE i.equipped=1
+                 ORDER BY o.layer ASC, o.id ASC",
+            )
             .and_then(|mut stmt| {
                 stmt.query_map([], |row| row.get::<_, String>(0))
                     .map(|rows| rows.filter_map(Result::ok).collect())
@@ -685,14 +750,55 @@ mod tests {
     }
 
     #[test]
-    fn equipping_is_exclusive() {
+    fn equipping_stacks_in_layer_order() {
         let store = memory_store();
         store.add_points(30, "测试").unwrap();
         store.buy_outfit("cat-hat").unwrap();
         store.buy_outfit("cat-scarf").unwrap();
         store.set_equipped("cat-hat", true).unwrap();
         store.set_equipped("cat-scarf", true).unwrap();
-        assert_eq!(store.equipped(), vec!["cat-scarf".to_string()]);
+        // 围巾 layer=2 在下，帽子 layer=3 在上
+        assert_eq!(
+            store.equipped(),
+            vec!["cat-scarf".to_string(), "cat-hat".to_string()]
+        );
+        store.set_equipped("cat-scarf", false).unwrap();
+        assert_eq!(store.equipped(), vec!["cat-hat".to_string()]);
+    }
+
+    #[test]
+    fn imported_outfits_keep_ownership_on_reimport() {
+        let store = memory_store();
+        store.add_points(50, "测试").unwrap();
+        store.buy_outfit("cat-hat").unwrap();
+        store.set_equipped("cat-hat", true).unwrap();
+
+        let item = crate::pack::ImportedOutfit {
+            id: "cat-hat".to_string(),
+            name: "新帽子".to_string(),
+            category: "outfit".to_string(),
+            target_pet: "cat".to_string(),
+            body_part: "head".to_string(),
+            layer: 5,
+            price: 9,
+            asset_path: "C:\\packs\\cat-hat.png".to_string(),
+        };
+        assert_eq!(store.register_outfits(&[item]).unwrap(), 1);
+
+        let outfits = store.list_outfits("cat");
+        let hat = outfits.iter().find(|o| o.id == "cat-hat").unwrap();
+        assert_eq!(hat.name, "新帽子");
+        assert_eq!(hat.price, 9);
+        assert_eq!(hat.layer, 5);
+        assert!(hat.owned, "重新导入不应丢失持有状态");
+        assert!(hat.equipped, "重新导入不应丢失穿戴状态");
+        assert_eq!(hat.asset_path.as_deref(), Some("C:\\packs\\cat-hat.png"));
+        assert_eq!(store.outfit_assets().len(), 1);
+        // 内置装扮没有资源图片
+        assert!(outfits
+            .iter()
+            .filter(|o| o.id != "cat-hat")
+            .all(|o| o.asset_path.is_none()));
     }
 
     #[test]

@@ -1,13 +1,16 @@
 use crate::ai::{self, AiReply, ChatPayload, TodoAction};
+use crate::assets::AssetLibrary;
 use crate::config::{self, AiConfig, AppSettings, MemoryMode, MemorySettings};
+use crate::pack;
 use crate::pet::{self, PetActor, PetTick};
 use crate::storage::{Store, Todo};
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::path::PathBuf;
 use std::ptr;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{SystemTime, UNIX_EPOCH};
-use windows::core::{PCWSTR, w};
+use windows::core::{PCWSTR, PWSTR, w};
 use windows::Win32::Foundation::{
     COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
@@ -38,6 +41,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::Win32::UI::Controls::{
     WC_BUTTONW, WC_COMBOBOXW, WC_EDITW, WC_LISTBOXW, WC_STATICW,
 };
+use windows::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
 
 const TIMER_HITTEST: usize = 1;
 const TIMER_ANIMATE: usize = 2;
@@ -65,6 +71,7 @@ struct AppState {
     store: Store,
     ai_config: AiConfig,
     memory: MemorySettings,
+    assets: AssetLibrary,
     chat_session_id: Option<String>,
     settings_hwnd: Option<HWND>,
     wardrobe_hwnd: Option<HWND>,
@@ -168,7 +175,13 @@ unsafe fn settings_state(hwnd: HWND) -> &'static mut SettingsState {
 
 unsafe fn paint(hwnd: HWND, state: &AppState) {
     let screen_dc = GetDC(Some(hwnd));
-    pet::render_pet(state.mem_dc, state.bits, &state.settings, &state.pet);
+    pet::render_pet(
+        state.mem_dc,
+        state.bits,
+        &state.settings,
+        &state.pet,
+        &state.assets,
+    );
     let size = state.settings.window_size as i32;
     let blend = BLENDFUNCTION {
         BlendOp: AC_SRC_OVER as u8,
@@ -303,7 +316,11 @@ unsafe fn apply_settings(hwnd: HWND, state: &mut AppState, incoming: &AppSetting
     state.settings = incoming;
     apply_topmost(hwnd, state.settings.always_on_top);
     let _ = config::save_settings(&state.settings);
+    let warnings = reload_assets(state);
     paint(hwnd, state);
+    for warning in warnings.iter().take(2) {
+        show_toast(hwnd, warning);
+    }
 }
 
 unsafe extern "system" fn main_wndproc(
@@ -499,6 +516,66 @@ unsafe fn show_notice(hwnd: HWND, text: &str) {
         w!("桌面宠物助手"),
         MB_OK | MB_ICONWARNING,
     );
+}
+
+/// 内置资源根目录：安装目录下的 `assets`，开发期再回退到当前目录。
+fn asset_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            roots.push(dir.join("assets"));
+        }
+    }
+    if let Ok(current) = std::env::current_dir() {
+        roots.push(current.join("assets"));
+    }
+    roots
+}
+
+/// 已导入装扮包的存放目录。
+fn packs_root() -> PathBuf {
+    config::config_dir().join("packs")
+}
+
+/// 按当前窗口尺寸重新加载资源库，返回需要提示的告警。
+unsafe fn reload_assets(state: &mut AppState) -> Vec<String> {
+    let outfit_files = state.store.outfit_assets();
+    let (library, warnings) =
+        AssetLibrary::load(state.settings.window_size, &asset_roots(), &outfit_files);
+    state.assets = library;
+    warnings
+}
+
+/// 弹出文件选择框，让用户显式选择一个本地 zip 装扮包。
+unsafe fn pick_pack_file(hwnd: HWND) -> Option<PathBuf> {
+    let mut buffer = [0u16; 512];
+    let filter: Vec<u16> = "装扮包 (*.zip)\0*.zip\0所有文件 (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title = wide("选择装扮包");
+    let mut options = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(buffer.as_mut_ptr()),
+        nMaxFile: buffer.len() as u32,
+        lpstrTitle: PCWSTR(title.as_ptr()),
+        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+    if !GetOpenFileNameW(&mut options).as_bool() {
+        return None;
+    }
+    let len = buffer
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(buffer.len());
+    let path = String::from_utf16_lossy(&buffer[..len]);
+    if path.trim().is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(path))
+    }
 }
 
 unsafe extern "system" fn settings_wndproc(
@@ -784,6 +861,8 @@ const ID_W_BUY: i32 = 303;
 const ID_W_EQUIP: i32 = 304;
 const ID_W_UNEQUIP: i32 = 305;
 const ID_W_CLOSE: i32 = 306;
+const ID_W_IMPORT: i32 = 307;
+const ID_W_MESSAGE: i32 = 308;
 
 const ID_T_TITLE: i32 = 401;
 const ID_T_MINUTES: i32 = 402;
@@ -920,7 +999,31 @@ unsafe extern "system" fn wardrobe_wndproc(
                 WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | BS_PUSHBUTTON as u32),
                 hinstance,
             );
-            for control in [combo, status, close] {
+            let import = make_control(
+                hwnd,
+                WC_BUTTONW,
+                "导入装扮包…",
+                ID_W_IMPORT,
+                120,
+                230,
+                220,
+                28,
+                WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | BS_PUSHBUTTON as u32),
+                hinstance,
+            );
+            let message = make_control(
+                hwnd,
+                WC_STATICW,
+                "可导入本地 zip 装扮包，导入时校验扩展名、路径与 SHA-256",
+                ID_W_MESSAGE,
+                20,
+                266,
+                320,
+                22,
+                WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0),
+                hinstance,
+            );
+            for control in [combo, status, close, import, message] {
                 apply_control_font(hwnd, control);
             }
             refresh_wardrobe(hwnd);
@@ -954,6 +1057,36 @@ unsafe extern "system" fn wardrobe_wndproc(
                             let _ = app.store.set_equipped(&outfit_id, equip);
                             refresh_equipped_cache(app);
                             paint(main_hwnd, app);
+                        }
+                    }
+                    refresh_wardrobe(hwnd);
+                }
+                ID_W_IMPORT => {
+                    let main_hwnd = wardrobe_state(hwnd).main_hwnd;
+                    if let Some(path) = pick_pack_file(hwnd) {
+                        let app = app_state(main_hwnd);
+                        let result = pack::import_pack(&path, &packs_root()).and_then(|report| {
+                            let count = app
+                                .store
+                                .register_outfits(&report.items)
+                                .map_err(|error| format!("登记装扮失败：{error}"))?;
+                            let warnings = reload_assets(app);
+                            Ok((report, count, warnings))
+                        });
+                        match result {
+                            Ok((report, count, warnings)) => {
+                                let mut text = format!(
+                                    "已导入「{}」{} 件装扮，可用积分购买后穿戴",
+                                    report.name, count
+                                );
+                                if let Some(first) = warnings.first() {
+                                    text = format!("{text}；{first}");
+                                }
+                                set_status(hwnd, ID_W_MESSAGE, &text);
+                            }
+                            Err(error) => {
+                                set_status(hwnd, ID_W_MESSAGE, &format!("导入失败：{error}"))
+                            }
                         }
                     }
                     refresh_wardrobe(hwnd);
@@ -1002,7 +1135,7 @@ unsafe fn open_wardrobe_window(main_hwnd: HWND, state: &mut AppState) {
         300,
         200,
         380,
-        310,
+        345,
         None,
         None,
         Some(hinstance),
@@ -1981,8 +2114,9 @@ pub fn run() {
         let pet = PetActor::new();
         let ai_config = config::load_ai_config();
         let memory = config::load_memory_settings();
+        let window_size = settings.window_size;
         let screen = GetDC(None);
-        let (mem_dc, bitmap, bits) = create_canvas(screen, settings.window_size);
+        let (mem_dc, bitmap, bits) = create_canvas(screen, window_size);
         ReleaseDC(None, screen);
         let mut state = Box::new(AppState {
             settings,
@@ -1990,6 +2124,7 @@ pub fn run() {
             store,
             ai_config,
             memory,
+            assets: AssetLibrary::empty(),
             chat_session_id: None,
             settings_hwnd: None,
             wardrobe_hwnd: None,
@@ -2001,6 +2136,7 @@ pub fn run() {
             bits,
         });
         refresh_equipped_cache(&mut state);
+        let asset_warnings = reload_assets(&mut state);
         let ex_style = WS_EX_LAYERED
             | WS_EX_TRANSPARENT
             | WS_EX_TOOLWINDOW
@@ -2029,6 +2165,9 @@ pub fn run() {
         update_click_through(hwnd, &state);
         if let Some(text) = startup_notice {
             show_notice(hwnd, &text);
+        }
+        for warning in asset_warnings.iter().take(2) {
+            show_toast(hwnd, warning);
         }
 
         let mut message = MSG::default();

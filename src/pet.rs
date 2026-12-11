@@ -1,3 +1,4 @@
+use crate::assets::AssetLibrary;
 use crate::config::AppSettings;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{COLORREF, POINT};
@@ -15,6 +16,19 @@ pub enum BehaviorState {
     Alert,
 }
 
+impl BehaviorState {
+    /// 与资源契约一致的状态名（`{pet}_{state}_{frame:02}.png`）。
+    pub fn name(self) -> &'static str {
+        match self {
+            BehaviorState::Idle => "idle",
+            BehaviorState::Walk => "walk",
+            BehaviorState::Sleep => "sleep",
+            BehaviorState::Interact => "interact",
+            BehaviorState::Alert => "alert",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PetTick {
     Redraw,
@@ -30,6 +44,7 @@ pub struct PetActor {
     state: BehaviorState,
     frame: u64,
     last_interaction: Instant,
+    state_started: Instant,
     direction: i32,
     /// 已穿戴装扮的**渲染缓存**，唯一真源是 `owned_items.equipped`。
     equipped: Vec<String>,
@@ -47,6 +62,7 @@ impl PetActor {
             state: BehaviorState::Idle,
             frame: 0,
             last_interaction: Instant::now(),
+            state_started: Instant::now(),
             direction: 1,
             equipped: Vec::new(),
         }
@@ -59,11 +75,13 @@ impl PetActor {
     pub fn notify_interaction(&mut self) {
         self.last_interaction = Instant::now();
         self.state = BehaviorState::Interact;
+        self.state_started = self.last_interaction;
         self.frame = 0;
     }
 
     pub fn notify_reminder(&mut self) {
         self.state = BehaviorState::Alert;
+        self.state_started = Instant::now();
         self.frame = 0;
     }
 
@@ -71,11 +89,25 @@ impl PetActor {
         self.equipped = equipped;
     }
 
+    /// 当前应显示的帧序号：按状态持续时间与帧率推进；非循环动画停在最后一帧。
+    pub fn frame_index(&self, count: usize, fps: u32, looped: bool, now: Instant) -> usize {
+        if count == 0 {
+            return 0;
+        }
+        let elapsed = now.duration_since(self.state_started).as_millis() as u64;
+        let step = elapsed * fps.max(1) as u64 / 1000;
+        if looped {
+            (step % count as u64) as usize
+        } else {
+            (step as usize).min(count - 1)
+        }
+    }
+
     pub fn tick(&mut self, now: Instant) -> PetTick {
         self.frame += 1;
         let idle = now.duration_since(self.last_interaction);
 
-        self.state = if self.state == BehaviorState::Alert && self.frame < 120 {
+        let next = if self.state == BehaviorState::Alert && self.frame < 120 {
             BehaviorState::Alert
         } else if idle >= Duration::from_secs(90) {
             BehaviorState::Sleep
@@ -86,6 +118,10 @@ impl PetActor {
         } else {
             BehaviorState::Idle
         };
+        if next != self.state {
+            self.state = next;
+            self.state_started = now;
+        }
 
         if self.state == BehaviorState::Walk && self.frame % 240 == 0 {
             if self.frame % 1800 == 0 {
@@ -256,20 +292,54 @@ unsafe fn draw_outfits(hdc: HDC, size: u32, pet_type: &str, equipped: &[String])
     }
 }
 
-pub unsafe fn render_pet(hdc: HDC, bits: *mut u8, settings: &AppSettings, pet: &PetActor) {
+pub unsafe fn render_pet(
+    hdc: HDC,
+    bits: *mut u8,
+    settings: &AppSettings,
+    pet: &PetActor,
+    assets: &AssetLibrary,
+) {
     let size = settings.window_size as usize;
     if bits.is_null() {
         return;
     }
-    std::slice::from_raw_parts_mut(bits, size * size * 4).fill(0);
+    let pixels = std::slice::from_raw_parts_mut(bits, size * size * 4);
+    pixels.fill(0);
     SetBkMode(hdc, TRANSPARENT);
 
-    if settings.pet_type == "dog" {
-        draw_dog(hdc, size as u32, pet.frame);
-    } else {
-        draw_cat(hdc, size as u32, pet.frame);
+    // 本体：优先用帧资源，缺失时回退到 GDI 程序化占位图形。
+    let mut used_frames = false;
+    if let Some(animation) = assets.animation(&settings.pet_type, pet.state().name()) {
+        if !animation.frames.is_empty() {
+            let index = pet.frame_index(
+                animation.frames.len(),
+                animation.fps,
+                animation.looped,
+                Instant::now(),
+            );
+            animation.frames[index].copy_into(pixels);
+            used_frames = true;
+        }
     }
-    draw_outfits(hdc, size as u32, &settings.pet_type, &pet.equipped);
+    if !used_frames {
+        if settings.pet_type == "dog" {
+            draw_dog(hdc, size as u32, pet.frame);
+        } else {
+            draw_cat(hdc, size as u32, pet.frame);
+        }
+    }
+
+    // 装扮：有资源图片的按 layer 顺序做预乘 alpha 叠加，其余走内置程序化绘制。
+    let mut procedural: Vec<String> = Vec::new();
+    for id in &pet.equipped {
+        match assets.outfit(id) {
+            Some(image) => image.blend_into(pixels),
+            None => procedural.push(id.clone()),
+        }
+    }
+    if !procedural.is_empty() {
+        draw_outfits(hdc, size as u32, &settings.pet_type, &procedural);
+    }
 
     let name: Vec<u16> = settings
         .pet_name
@@ -285,9 +355,10 @@ pub unsafe fn render_pet(hdc: HDC, bits: *mut u8, settings: &AppSettings, pet: &
         TextOutW(hdc, size as i32 * 68 / 100, size as i32 * 18 / 100, &zzz);
     }
 
-    let pixels = std::slice::from_raw_parts_mut(bits, size * size * 4);
+    // GDI 写入的像素 alpha 恒为 0，需要补成不透明；
+    // 帧资源是预乘 alpha，全透明像素的 RGB 必为 0，不会被这条规则误伤。
     for pixel in pixels.chunks_exact_mut(4) {
-        if pixel[0] != 0 || pixel[1] != 0 || pixel[2] != 0 {
+        if pixel[3] == 0 && (pixel[0] != 0 || pixel[1] != 0 || pixel[2] != 0) {
             pixel[3] = 255;
         }
     }
@@ -319,5 +390,46 @@ mod tests {
         pet.last_interaction = Instant::now() - Duration::from_secs(120);
         let _ = pet.tick(Instant::now());
         assert_eq!(pet.state(), BehaviorState::Sleep);
+    }
+
+    #[test]
+    fn state_names_match_resource_contract() {
+        assert_eq!(BehaviorState::Idle.name(), "idle");
+        assert_eq!(BehaviorState::Walk.name(), "walk");
+        assert_eq!(BehaviorState::Sleep.name(), "sleep");
+        assert_eq!(BehaviorState::Interact.name(), "interact");
+        assert_eq!(BehaviorState::Alert.name(), "alert");
+    }
+
+    #[test]
+    fn frame_index_advances_and_clamps() {
+        let pet = PetActor::new();
+        let start = pet.state_started;
+        // 12fps × 4 帧循环：250ms → 第 3 帧，1s → 回到第 0 帧
+        assert_eq!(pet.frame_index(4, 12, true, start), 0);
+        assert_eq!(
+            pet.frame_index(4, 12, true, start + Duration::from_millis(250)),
+            3
+        );
+        assert_eq!(
+            pet.frame_index(4, 12, true, start + Duration::from_millis(1000)),
+            0
+        );
+        // 非循环动画停在最后一帧
+        assert_eq!(
+            pet.frame_index(4, 12, false, start + Duration::from_secs(5)),
+            3
+        );
+        assert_eq!(pet.frame_index(0, 12, true, start), 0);
+    }
+
+    #[test]
+    fn state_change_restarts_animation_clock() {
+        let mut pet = PetActor::new();
+        let before = pet.state_started;
+        std::thread::sleep(Duration::from_millis(5));
+        pet.notify_interaction();
+        assert_eq!(pet.state(), BehaviorState::Interact);
+        assert!(pet.state_started > before);
     }
 }
